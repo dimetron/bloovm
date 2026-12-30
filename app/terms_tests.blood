@@ -1,0 +1,114 @@
+namespace bloovm.terms
+
+fn event(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind, x: 30.0, y: 30.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 756.0, h: 672.0 }, mods, time_ns: 0 }
+}
+
+fn say(e: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let scrolled: f32 = 0.0
+    translate(e, ui.terminal.CellMetrics.default_mono(), vt.GridSize.new(24, 80), mut scrolled)
+}
+
+test "terminals of a sandbox take the lowest free number" {
+    assert next_number([], "a") == 1
+    assert next_number([blank(1, "a", 1), blank(2, "b", 2), blank(3, "a", 3)], "a") == 2
+    assert next_number([blank(1, "a", 2), blank(2, "a", 1)], "a") == 3
+}
+
+test "keys go to the shell, those with Cmd stay unless they copy, paste or find" {
+    let cmd = ui.Mods { cmd: true }
+    assert wants(event(.Key { key: .Char { ch: KEY_C }, repeat: false }, ui.Mods { ctrl: true }))
+    assert wants(event(.Key { key: .Char { ch: KEY_V }, repeat: false }, cmd))
+    assert !wants(event(.Key { key: .Char { ch: 'q' }, repeat: false }, cmd))
+    assert !wants(event(.Key { key: .Enter, repeat: false }, cmd))
+    assert wants(event(.Text { text: "a" }, ui.Mods {}))
+}
+
+test "events in the words of the terminal" {
+    assert say(event(.Text { text: "é" }, ui.Mods {})) is .Some(.Commit { text: "é", .. })
+    assert say(event(.Key { key: .Space, repeat: false }, ui.Mods {})) is .Some(.Commit { text: " ", .. })
+    assert say(event(.Key { key: .Char { ch: KEY_C }, repeat: false }, ui.Mods { cmd: true })) is .Some(.Copy)
+    assert say(event(.Key { key: .Char { ch: KEY_V }, repeat: false }, ui.Mods { cmd: true })) is .Some(.Paste(_))
+    let .Some(.Key(k)) = say(event(.Key { key: .Char { ch: KEY_C }, repeat: false }, ui.Mods { ctrl: true })) else { std.test.fail_msg("no key"); return }
+    assert k.mods.ctrl && k.key == .Char(KEY_C)
+    let .Some(.PointerDown { col, row, .. }) = say(event(.Down { button: .Left, clicks: 1 }, ui.Mods {})) else { std.test.fail_msg("no click"); return }
+    assert col == 2 && row == 1
+}
+
+test "a slow wheel adds up to lines" {
+    let scrolled: f32 = 0.0
+    let e = event(.Wheel { dx: 0.0, dy: 10.0, precise: true }, ui.Mods {})
+    let m = ui.terminal.CellMetrics.default_mono()
+    assert translate(e, m, vt.GridSize.new(24, 80), mut scrolled) is .None
+    assert translate(e, m, vt.GridSize.new(24, 80), mut scrolled) is .Some(.Scroll { .. })
+}
+
+test "only addresses of the web open in the browser" {
+    assert is_web("https://example.com")
+    assert !is_web("file:///etc/passwd")
+    assert !is_web("x-apple.systempreferences:")
+}
+
+/// Feeds output and names the terminal as `pump` does.
+fn print(mut t: Term, text: str) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(std.bytes.of_str(text).view_of(), 0, mut actions)
+    for a in actions {
+        if a is .TitleChanged(title) {
+            t.name(title)
+        }
+    }
+}
+
+test "a program names its terminal" {
+    let t = blank(1, "a", 2)
+    assert t.title() == "Terminal 2"
+    print(mut t, "\x1b]0;vim notes\x07text")
+    assert t.title() == "vim notes"
+    print(mut t, "\x1b]2;htop\x1b\\")
+    assert t.title() == "htop"
+    print(mut t, "\x1b]2;\x07")
+    assert t.title() == "Terminal 2"
+}
+
+test "the title of the shell does not replace one that was asked for" {
+    let t = blank(1, "a", 2)
+    print(mut t, "\x1b]2;\u{2060}~/shop\x07")
+    assert t.title() == "~/shop"
+    // printf in a prompt: the shell names the command, printf the terminal, the shell its folder.
+    print(mut t, "\x1b]2;\u{2060}printf x\x07\x1b]0;mine\x07\x1b]2;\u{2060}~/shop\x07")
+    assert t.title() == "mine"
+    print(mut t, "\x1b]0;\x07\x1b]2;\u{2060}~\x07")
+    assert t.title() == "~"
+}
+
+test "splits halve the room" {
+    assert size_at("", 801.0, 601.0) == (801.0, 601.0)
+    assert size_at("r", 801.0, 601.0) == (400.0, 601.0)
+    assert size_at("rb", 801.0, 601.0) == (400.0, 300.0)
+}
+
+test "the neighbor takes the room of a closed pane" {
+    assert sibling("rb") == "rt"
+    assert sibling("") == ""
+    // Left, and right split into top and bottom. Without the left one, right has all.
+    assert without("rt", "l") == "t"
+    assert without("rb", "l") == "b"
+    // Without the bottom one, the top one is the right half.
+    assert without("rt", "rb") == "r"
+    assert without("l", "rb") == "l"
+    assert without("l", "r") == ""
+}
+
+test "Cmd-D and Cmd-Shift-D split" {
+    assert split_wish(event(.Key { key: .Char { ch: KEY_D }, repeat: false }, ui.Mods { cmd: true })) == .Some(false)
+    assert split_wish(event(.Key { key: .Char { ch: KEY_D }, repeat: false }, ui.Mods { cmd: true, shift: true })) == .Some(true)
+    assert split_wish(event(.Key { key: .Char { ch: KEY_D }, repeat: false }, ui.Mods { ctrl: true })) is .None
+    assert split_wish(event(.Key { key: .Char { ch: KEY_D }, repeat: true }, ui.Mods { cmd: true })) is .None
+}
+
+test "a program can use the clipboard only right after the person did something" {
+    assert is_recent(1000, 2000)
+    assert !is_recent(1000, 6000000000)
+    assert !is_recent(0, 10)
+}

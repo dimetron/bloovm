@@ -1,0 +1,23 @@
+/// The icon in the menu bar. Its menu is in `tray.m`; what each entry does is `bloovm.window.pick`.
+namespace bloovm.tray
+
+extern service Tray {
+    fn open() -> i32 = "bloovm_tray_open"
+    fn set(text: [u8], running: u64) = "bloovm_tray_set"
+    fn read(mut into: [u8]) -> i64 = "bloovm_tray_read"
+    fn dock(visible: bool) = "bloovm_tray_dock"
+}
+
+/// The entries picked since the last call.
+pub fn picked() -> Vec<str> needs { Tray } {
+    let room = std.Vec.filled(1024, 0u8)
+    let n = Tray.read(mut room)
+    let lines: Vec<str> = []
+    if n > 0 {
+        let text = std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()])
+        for line in text.lines() {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}

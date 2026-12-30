@@ -1,0 +1,24 @@
+namespace bloovm.door
+
+test "the head of a request" {
+    assert head_of("POST /x HTTP/1.1\r\nHost: d\r\n") is .None
+    let .Some(h) = head_of("POST /v1.52/containers/create?name=a HTTP/1.1\r\ncontent-length: 12\r\nConnection: keep-alive\r\n\r\n{}") else { std.test.fail_msg("no head"); return }
+    assert h.method == "POST"
+    assert h.body == 12
+    assert !h.is_upgrade
+    assert closing("GET / HTTP/1.1\r\nConnection: keep-alive\r\nHost: d\r\n\r\n", false) == "GET / HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n"
+    let up = "POST /session HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+    assert closing(up, true) == up
+}
+
+test "which requests need folders" {
+    assert is_create("POST", "/v1.52/containers/create?name=a")
+    assert is_create("POST", "/containers/create")
+    assert !is_create("POST", "/v1.52/containers/ab12/start")
+    assert !is_create("GET", "/v1.52/containers/create")
+}
+
+test "a body in chunks" {
+    assert dechunk("4\r\nab{}\r\n2\r\ncd\r\n0\r\n\r\n") == .Some("ab{}cd")
+    assert dechunk("4\r\nab") is .None
+}

@@ -1,0 +1,10 @@
+namespace bloovm.default
+
+test "the current contexts, as docker and kubectl write them" {
+    assert docker_context("{\n\t\"auths\": {},\n\t\"currentContext\": \"bloovm-a\"\n}") == "bloovm-a"
+    assert docker_context("{\n\t\"auths\": {}\n}") == ""
+    assert docker_context("\"currentContext\"") == ""
+    assert kube_context("apiVersion: v1\ncurrent-context: bloovm-a\nkind: Config\n") == "bloovm-a"
+    assert kube_context("current-context: \"\"\n") == ""
+    assert kube_context("") == ""
+}

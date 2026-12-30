@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# k3s on the containerd that Docker uses too. Settings: /etc/rancher/k3s/config.yaml
+
+name="k3s"
+supervisor=supervise-daemon
+command="/usr/bin/k3s"
+command_args="server"
+output_log="/var/log/k3s.log"
+error_log="/var/log/k3s.log"
+pidfile="/run/k3s.pid"
+respawn_delay=5
+respawn_max=0
+rc_ulimit="-c unlimited -n 1048576 -u unlimited"
+export PATH="/usr/libexec/cni:$PATH"
+
+depend() {
+	need net cgroups dbus
+	after firewall containerd
+}
+
+start_pre() {
+	checkpath -f -m 0644 -o root:root /var/log/k3s.log
+}

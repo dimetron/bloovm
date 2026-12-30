@@ -1,0 +1,8 @@
+# Says also what a global ignore list often hides.
+!.gitignore
+/build/
+/.task/
+.DS_Store
+!/.claude/
+/.claude/*
+!/.claude/skills/

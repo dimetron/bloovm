@@ -1,0 +1,5 @@
+#!/bin/sh
+# One connection to the SSH agent of the Mac. Without the permission it ends at once: the VM would only leave
+# a connection without an answer.
+[ -e /run/bloovm/you/agent ] || exit 1
+exec socat - VSOCK-CONNECT:2:1026,connect-timeout=3

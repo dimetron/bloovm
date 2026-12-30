@@ -1,0 +1,28 @@
+# Oh My Zsh, completions and the Starship prompt for shells in a sandbox.
+# Your own ~/.zshrc comes after it.
+
+export ZSH=/usr/share/oh-my-zsh
+ZSH_CACHE_DIR=~/.cache/oh-my-zsh
+ZSH_COMPDUMP=$ZSH_CACHE_DIR/zcompdump
+mkdir -p $ZSH_CACHE_DIR/completions
+ZSH_THEME= # Starship draws the prompt
+DISABLE_AUTO_UPDATE=true
+DISABLE_AUTO_TITLE=true # see below
+plugins=(git golang docker docker-compose kubectl helm fzf sudo extract jsontools encode64 colored-man-pages aliases)
+source $ZSH/oh-my-zsh.sh
+
+source /etc/zsh/highlighting.zsh
+source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
+source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh # must be the last
+
+[[ -e ~/.config/starship.toml ]] || export STARSHIP_CONFIG=/etc/starship.toml
+eval "$(starship init zsh)"
+
+# Names the terminal after the command that runs, else the folder. The word joiner (U+2060) in front tells
+# bloovm that this is only the usual title, so that one from `printf '\e]2;TITLE\a'` or a program stays.
+bloovm_title() { print -rn -- $'\e]2;\u2060'"${(V)1}"$'\a' }
+bloovm_title_command() { bloovm_title "${1%%$'\n'*}" }
+bloovm_title_folder() { bloovm_title "${(%):-%~}" }
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec bloovm_title_command
+add-zsh-hook precmd bloovm_title_folder

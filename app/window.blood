@@ -1,0 +1,1847 @@
+/// The window. It draws what the supervisors wrote to disk, read again every second, and starts
+/// other processes for everything that takes time. So it never waits for a guest.
+namespace bloovm.window
+
+const DARK: ui.tokens.Theme = .Dark
+
+@derive(Copy, Eq)
+pub enum WinId { Main }
+
+pub struct Row {
+    pub config: bloovm.model.Config
+    pub state: bloovm.model.State
+    pub facts: bloovm.model.Facts
+}
+
+/// The sheet over the window, if any.
+@derive(Copy, Eq)
+pub enum Sheet { None, Create, Remove, FileName, FileDelete }
+
+pub struct Model {
+    pub rows: Vec<Row> = []
+    pub selected: str = ""
+    pub has_image: bool = false
+    pub is_building: bool = false
+    /// The image was asked for here, and neither came nor failed yet.
+    pub awaits_image: bool = false
+    pub sheet: Sheet = .None
+    pub name: ui.TextField = ui.TextField {}
+    pub cpus: u64 = 1
+    pub memory: u64 = 1
+    pub problem: str = ""
+    /// The current contexts of docker and kubectl on this Mac.
+    pub docker_now: str = ""
+    pub kube_now: str = ""
+    /// The sandbox that is being made the default.
+    pub awaits_default: Option<str> = .None
+    /// What the person chose for Docker and k3s shows at once, the guest some seconds later.
+    pub docker_wish: Option<(str, bool)> = .None
+    pub k3s_wish: Option<(str, bool)> = .None
+    pub wish_age: u64 = 0
+    /// The service that is on its way to a port of the Mac, and since how many seconds.
+    pub forward_wish: Option<str> = .None
+    pub forward_age: u64 = 0
+    /// What pods and services are searched for.
+    pub find: ui.TextField = ui.TextField {}
+    /// The namespaces that are open, or closed in a small cluster.
+    pub flipped: Vec<str> = []
+    /// The sandbox whose switch for SSH and git was used, until the process for it ends.
+    pub awaits_identity: Option<str> = .None
+    pub terms: Vec<bloovm.terms.Term> = []
+    /// The terminal in the main part, if not the sandbox itself.
+    pub term: Option<u64> = .None
+    pub next_term: u64 = 1
+    /// A large paste is on its way.
+    pub is_sending: bool = false
+    /// Set when the keyboard should go to the terminal.
+    pub wants_focus: bool = false
+    /// Closing the window leaves the icon in the menu bar.
+    pub is_shown: bool = true
+    pub is_quitting: bool = false
+    /// Tells when an entry of that menu was picked, -1 without one.
+    pub tray: i32 = -1
+    /// The files beside the terminals.
+    pub shows_files: bool = false
+    pub files: bloovm.files.Tree = bloovm.files.Tree {}
+    /// The folder that was asked for last.
+    pub files_at: str = ""
+    /// The path whose menu is open, and whether it is a folder. The top folder is "".
+    pub file_menu: Option<(str, bool)> = .None
+    /// What is being done to a file: new, folder, rename or delete, and its path from the top.
+    pub file_verb: str = ""
+    pub file_path: str = ""
+    /// Full path that is being changed, until the guest did it.
+    pub awaits_file: Option<str> = .None
+    /// A file shown as a page, over the terminals of its tab.
+    pub preview: Option<bloovm.preview.Preview> = .None
+    pub next_preview: u64 = 1
+    pub start_width: f32 = 980.0
+    pub width: f32 = 980.0
+    pub height: f32 = 720.0
+}
+
+pub enum Msg {
+    Tick
+    Select { name: str }
+    MakeImage
+    OpenCreate
+    OpenRemove
+    CloseSheet
+    Name { change: ui.FieldChange }
+    Cpus { choice: u64 }
+    Memory { choice: u64 }
+    Create
+    Remove
+    Start
+    Stop
+    OpenTerm { vm: str }
+    ShowTerm { id: u64 }
+    CloseTerm { id: u64 }
+    CloseTab { tab: u64 }
+    Split { id: u64, down: bool }
+    TermInput { id: u64, event: ui.InputEvent }
+    ToggleFiles
+    RefreshFiles
+    PickFile { path: str, is_dir: bool }
+    FileMenu { path: str, is_dir: bool }
+    CloseFileMenu
+    AnswerClipboard { is_yes: bool }
+    ReloadPreview
+    EditPreview
+    ClosePreview
+    FileMenuPick { entry: u64 }
+    ChangeFile
+    Hide
+    /// Some terminal has output, or the menu bar was used.
+    Output
+    Docker
+    K3s
+    Identity { on: bool }
+    /// `shop/web:80` of the sandbox that is shown.
+    Forward { service: str, on: bool }
+    CopyEnv
+    MakeDefault
+    OpenPort { port: u64 }
+    ClearProblem
+    Find { change: ui.FieldChange }
+    /// Opens or closes a namespace.
+    ToggleSpace { name: str }
+}
+
+pub const CPUS: [u64; 4] = [2, 4, 6, 8]
+pub const MEMORY: [u64; 4] = [2048, 4096, 8192, 16384]
+
+const SIDE: f32 = 224.0
+const TERM_HEAD: f32 = 48.0
+const STATUS_BAR: f32 = 28.0
+const FILES: f32 = 248.0
+const PAGE_HEAD: f32 = 36.0
+/// With so few pods and ports, all of them are shown at once.
+const SMALL_CLUSTER: u64 = 10
+const LINE: f32 = 28.0
+const SPACE_GAP: f32 = 16.0
+
+/// The room for the terminals of one tab.
+pub fn Model.pane(m: Model) -> (f32, f32) { (std.num.max(m.width - SIDE - (if m.shows_files { FILES } else { 0.0 }), 100.0), std.num.max(m.height - TERM_HEAD - STATUS_BAR, 60.0)) }
+
+fn Model.term_at(m: Model, id: u64) -> Option<u64> {
+    for i in 0..m.terms.len() {
+        if m.terms[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Model.panes_of(m: Model, tab: u64) -> u64 {
+    let n: u64 = 0
+    for t in m.terms {
+        if t.tab == tab {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Model.current(m: Model) -> Option<view Row> {
+    for i in 0..m.rows.len() {
+        if m.rows[i].config.name == m.selected {
+            return m.rows.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Whether Docker is on, as the person sees it.
+pub fn Model.docker_on(m: Model, r: Row) -> bool {
+    if m.docker_wish is .Some(w) && w.0 == r.config.name {
+        return w.1
+    }
+    !(r.facts.docker is .Off)
+}
+
+/// Whether k3s is on, as the person sees it.
+pub fn Model.k3s_on(m: Model, r: Row) -> bool {
+    if m.k3s_wish is .Some(w) && w.0 == r.config.name {
+        return w.1
+    }
+    !(r.facts.k3s is .Off)
+}
+
+// ---- Drawing
+
+/// The width of the main part without its margins. The layout follows it.
+fn Model.room(m: Model) -> f32 { std.num.max(m.width - SIDE - 56.0, 200.0) }
+
+/// Settings stay in view, except in a window so low that they would hide the rest.
+fn Model.pins_settings(m: Model) -> bool { m.height >= 560.0 }
+
+const NARROW: f32 = 600.0
+const WIDE: f32 = 880.0
+
+
+fn ink(i: ui.tokens.Ink) -> ui.Color { ui.Color.from_rgb(DARK.ink(i).rgb, 1.0) }
+
+fn tone(t: ui.tokens.Tone) -> ui.Color { ui.Color.from_rgb(DARK.tone(t).rgb, 1.0) }
+
+fn text(size: f32, face: u8, i: ui.tokens.Ink) -> ui.Style {
+    ui.Style { font: ui.Font { size_pt: size, face }, color: .Some(ink(i)) }
+}
+
+/// The main button of a view. The kit's own is red, which reads as a warning here.
+fn main_button(mut v: ui.View<Msg>, key: str, label: str, is_off: bool, move msg: Msg) {
+    if is_off {
+        ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { disabled: true }, DARK, move msg)
+        return
+    }
+    let look = v.style(ui.Style {
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, align: .Center },
+        color: .Some(ui.Color.from_rgb(0xffffff, 1.0)),
+        bg: .Some(ui.Color.from_rgb(0x2563eb, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0x3b74f0, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(0x1d4fc4, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    v.button_styled(key, label, look, move msg)
+}
+
+fn phase_tone(p: bloovm.model.Phase) -> ui.kit.BadgeTone {
+    match p {
+        .Stopped => .Neutral
+        .Booting => .Accent
+        .Ready => .Ok
+        .Stopping => .Warn
+        .Failed => .Danger
+    }
+}
+
+fn phase_color(p: bloovm.model.Phase) -> ui.Color {
+    match p {
+        .Stopped => ink(.Faint)
+        .Booting => ink(.Accent)
+        .Ready => ink(.Ok)
+        .Stopping => ink(.Warn)
+        .Failed => ink(.Danger)
+    }
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(tone(.Base)) })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            sidebar(m, mut v)
+            v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if m.term is .Some(id) && m.term_at(id) is .Some(i) {
+                    terminals(m, m.terms[i], mut v)
+                } else {
+                    v.scroll("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 28.0, right: 28.0, top: 24.0, bottom: 12.0 } }) { mut v =>
+                        v.col("content", ui.Box { gap: 14.0 }) { mut v =>
+                            if !m.problem.is_empty() {
+                                ui.kit.toast(mut v, "problem", .Danger, m.problem, "Close", DARK, .Some(.ClearProblem))
+                            }
+                            if !m.has_image {
+                                no_image(m, mut v)
+                            } else if m.current() is .Some(r) {
+                                details(m, r, mut v)
+                            } else {
+                                ui.kit.empty_state(
+                                    mut v, "empty", "", "No sandbox yet",
+                                    "A sandbox is a Linux microVM with its own Docker and Kubernetes.",
+                                    "New sandbox", DARK, .Some(.OpenCreate),
+                                )
+                            }
+                        }
+                    }
+                }
+                if m.term is .None && m.has_image && m.pins_settings() && m.current() is .Some(r) && r.state.phase is .Ready {
+                    v.col("pinned", ui.Box { pad: ui.Insets { left: 28.0, right: 28.0, top: 6.0, bottom: 10.0 } }) { mut v => settings(m, r, mut v) }
+                }
+                if m.in_view() is .Some(r) && (m.term is .Some(_) || r.state.phase is .Ready) {
+                    status_bar(m, r, mut v)
+                }
+            }
+        }
+        create_sheet(m, mut v)
+        remove_sheet(m, mut v)
+        file_sheets(m, mut v)
+        if m.term is .Some(id) && m.term_at(id) is .Some(i) && m.terms[i].wants_clipboard is .Some(_) {
+            v.col("clipboard", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SIDE + 16.0, right: 16.0, top: TERM_HEAD + 10.0 } }) { mut v =>
+                let card = v.style(ui.Style { bg: .Some(tone(.Raised)), radius: 8.0, blocks_input: true })
+                v.row("ask", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 8.0, align: .Center }) { mut v =>
+                    note(mut v, "A program in ${m.terms[i].vm} asks for the text on your clipboard.")
+                    v.spacer("space", .Fill, .Fixed(1.0))
+                    ui.kit.button(mut v, "no", "Refuse", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, DARK, .AnswerClipboard(false))
+                    ui.kit.button(mut v, "yes", "Allow once", ui.kit.ButtonStyle { size: .Sm }, DARK, .AnswerClipboard(true))
+                }
+            }
+        }
+        if m.term is .Some(_) && !m.problem.is_empty() {
+            v.col("problems", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SIDE + 16.0, right: 16.0, bottom: STATUS_BAR + 16.0 }, justify: .End }) { mut v =>
+                ui.kit.toast(mut v, "problem", .Danger, m.problem, "Close", DARK, .Some(.ClearProblem))
+            }
+        }
+    }
+}
+
+fn no_image(m: Model, mut v: ui.View<Msg>) {
+    if m.is_building {
+        ui.kit.empty_state(
+            mut v, "building", "", "Making the Linux image",
+            "Alpine Linux, Docker and k3s are installed in a VM. This takes some minutes.",
+            "", DARK, .None,
+        )
+    } else {
+        ui.kit.empty_state(
+            mut v, "image", "", "A Linux image is needed once",
+            "It is made on this Mac from the packages of Alpine Linux: about 800 MB.",
+            "Make the image", DARK, .Some(.MakeImage),
+        )
+    }
+}
+
+fn sidebar(m: Model, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(tone(.Sunken)) })
+    let name = v.style(text(13.0, ui.FACE_MEDIUM, .Text))
+    let small = v.style(text(11.0, ui.FACE_REGULAR, .Quiet))
+    let plain = v.style(ui.Style { radius: 6.0, hover_bg: .Some(tone(.Raised)) })
+    let chosen = v.style(ui.Style { radius: 6.0, bg: .Some(tone(.Selected)) })
+    v.col("sidebar", ui.Box { w: .Fixed(SIDE), h: .Fill, style: side, pad: ui.Insets.xy(12.0, 18.0), gap: 4.0 }) { mut v =>
+        // The window's own three buttons lie here.
+        v.spacer("lights", .Fill, .Fixed(25.0))
+        for r in m.rows {
+            let n = r.config.name
+            let dot = v.style(ui.Style { bg: .Some(phase_color(r.state.phase)), radius: 4.0 })
+            let look = if n == m.selected && m.term is .None { chosen } else { plain }
+            v.row(n, ui.Box { style: look, pad: ui.Insets.xy(10.0, 7.0), gap: 10.0, align: .Center }) { mut v =>
+                v.on_click(.Select(n.clone()))
+                v.stack("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot }) { mut _v => }
+                v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                    v.label_styled(n, name)
+                    v.label_styled(r.state.phase.label(), small)
+                }
+            }
+            for t in m.terms {
+                if t.vm == n && t.is_last {
+                    leaf(t, m.term == .Some(t.id), m.panes_of(t.tab), mut v)
+                }
+            }
+        }
+        v.spacer("space", .Fill, .Fill)
+        ui.kit.button(mut v, "new", "New sandbox", ui.kit.ButtonStyle { fill: true, disabled: !m.has_image }, DARK, .OpenCreate)
+    }
+}
+
+/// A tab in the tree, below its sandbox. It has the name of the pane that was used last.
+fn leaf(t: bloovm.terms.Term, is_shown: bool, panes: u64, mut v: ui.View<Msg>) {
+    let id = t.id
+    let tab = t.tab
+    let quiet = v.style(text(11.0, ui.FACE_REGULAR, .Quiet))
+    let look = v.style(if is_shown {
+        ui.Style { radius: 6.0, bg: .Some(tone(.Selected)) }
+    } else {
+        ui.Style { radius: 6.0, hover_bg: .Some(tone(.Raised)) }
+    })
+    let name = v.style(text(12.0, ui.FACE_REGULAR, if t.is_live() { .Text } else { .Faint }))
+    let close = v.style(ui.Style { radius: 4.0, color: .Some(ink(.Quiet)), hover_bg: .Some(tone(.Sunken)) })
+    let sign = v.style(ui.Style { color: .Some(ink(.Quiet)) })
+    v.row_at("term", tab, ui.Box { style: look, pad: ui.Insets { top: 5.0, right: 6.0, bottom: 5.0, left: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.ShowTerm(id))
+        v.icon_styled("icon", "terminal", ui.Size { w: 15.0, h: 13.0 }, ui.IconSpec {}, sign)
+        v.text_box("name", ui.tokens.fit(t.title(), if panes > 1 { 15 } else { 18 }, .Right), .Fill, .Hug, name)
+        if panes > 1 {
+            v.label_styled("$panes", quiet)
+        }
+        v.row("close", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: close, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.CloseTab(tab))
+            v.icon("x", "xmark", ui.Size { w: 9.0, h: 9.0 }, ui.IconSpec {})
+        }
+    }
+}
+
+/// The id of the pane at `path`, to send the keyboard there. `panes` names its views the same way.
+fn pane_key(path: str, asks: bool) -> ui.Id {
+    let id = ui.key("window").child("split").child("right").child("term").child("body").child("area")
+    for i in 0..path.len() {
+        id = id.child("box").child(path[i..i + 1])
+    }
+    id.child(if asks { "cover" } else { "pane" })
+}
+
+/// The id of the field for a name in a sheet. `ui.kit.dialog` names what is around it.
+fn field_key(sheet: str) -> ui.Id {
+    ui.key("window").child(sheet).child("center").child("middle").child("panel").child("form").child("name")
+}
+
+/// The tab of terminal `t`, which has the keyboard.
+fn terminals(m: Model, t: bloovm.terms.Term, mut v: ui.View<Msg>) {
+    let id = t.id
+    let strong = v.style(text(14.0, ui.FACE_SEMIBOLD, .Title))
+    let quiet = v.style(text(12.0, ui.FACE_REGULAR, .Quiet))
+    v.col("term", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(TERM_HEAD), pad: ui.Insets.xy(16.0, 0.0), gap: 8.0, align: .Center }) { mut v =>
+            v.label_styled(t.vm, strong)
+            v.label_styled(ui.tokens.fit(t.title(), 60, .Right), quiet)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            ui.kit.button(mut v, "files", if m.shows_files { "Hide files" } else { "Files" }, ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, DARK, .ToggleFiles)
+            ui.kit.button(mut v, "another", "New terminal", ui.kit.ButtonStyle { size: .Sm }, DARK, .OpenTerm(t.vm.clone()))
+            ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, DARK, .CloseTerm(id))
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if m.previewed() is .Some(p) {
+                preview(p, mut v)
+            } else {
+                v.stack("area", ui.Box { w: .Fill, h: .Fill }) { mut v => panes(m, t.tab, "", mut v) }
+            }
+            if m.shows_files {
+                files(m, mut v)
+            }
+        }
+    }
+}
+
+/// The page that is to be seen now, if any.
+fn Model.previewed(m: Model) -> Option<view bloovm.preview.Preview> {
+    if m.preview is .Some(p) && m.term is .Some(id) && m.term_at(id) is .Some(i) && m.terms[i].tab == p.tab {
+        return .Some(p)
+    }
+    .None
+}
+
+/// The bar above a page, which `web.m` lays below it.
+fn preview(p: bloovm.preview.Preview, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(tone(.Raised)) })
+    let strong = v.style(text(12.0, ui.FACE_SEMIBOLD, .Title))
+    v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(PAGE_HEAD), pad: ui.Insets.xy(14.0, 0.0), gap: 6.0, align: .Center, style: bar }) { mut v =>
+            v.text_box("name", ui.tokens.fit(p.path, 60, .Left), .Fill, .Hug, strong)
+            ui.kit.button(mut v, "reload", "Reload", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, DARK, .ReloadPreview)
+            ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle { size: .Sm }, DARK, .EditPreview)
+            ui.kit.button(mut v, "back", "Close", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, DARK, .ClosePreview)
+        }
+        if !p.is_ready || !p.problem.is_empty() {
+            v.col("wait", ui.Box { pad: ui.Insets.all(18.0) }) { mut v => note(mut v, if p.problem.is_empty() { "Reading the file." } else { p.problem }) }
+        }
+    }
+}
+
+/// The files of the folder that the terminal is in.
+fn files(m: Model, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(tone(.Sunken)) })
+    let strong = v.style(text(12.0, ui.FACE_SEMIBOLD, .Title))
+    let small = v.style(text(11.0, ui.FACE_REGULAR, .Quiet))
+    let quiet = v.style(ui.Style { color: .Some(ink(.Quiet)) })
+    let plain = v.style(ui.Style { radius: 5.0, hover_bg: .Some(tone(.Raised)) })
+    let chosen = v.style(ui.Style { radius: 5.0, bg: .Some(tone(.Selected)) })
+    let is_here = !m.files.root.is_empty()
+    let under = ""
+    v.stack("files", ui.Box { w: .Fixed(FILES), h: .Fill, style: side }) { mut v =>
+        v.col("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(34.0), pad: ui.Insets { left: 14.0, right: 6.0 }, gap: 2.0, align: .Center }) { mut v =>
+                v.text_box("folder", ui.tokens.fit(if is_here { bloovm.files.base(m.files.root) } else { "Files" }, 24, .Right), .Fill, .Hug, strong)
+                if is_here {
+                    ui.kit.icon_button(mut v, "new", "New file or folder", "plus", .Sm, .Ghost, DARK, .FileMenu { path: "", is_dir: true })
+                }
+                ui.kit.icon_button(mut v, "again", "Read the files again", "arrow.clockwise", .Sm, .Ghost, DARK, .RefreshFiles)
+            }
+            v.scroll("tree", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                for r in m.files.rows() {
+                    let id = v.scope_id().child(r.path)
+                    if v.hover_within(id) {
+                        under = r.path.clone()
+                    }
+                    let is_chosen = m.file_menu is .Some(f) && f.0 == r.path
+                    let color: ui.tokens.Ink = match r.mark {
+                        "" => .Text
+                        "A" | "U" => .Ok
+                        "D" | "C" => .Danger
+                        _ => .Warn
+                    }
+                    let name = v.style(text(12.0, ui.FACE_REGULAR, color))
+                    let left = 4.0 + r.depth.to_f32() * 14.0
+                    v.row(r.path, ui.Box { w: .Fill, h: .Fixed(24.0), style: if is_chosen { chosen } else { plain }, pad: ui.Insets { left, right: 8.0 }, gap: 5.0, align: .Center }) { mut v =>
+                        v.on_click(.PickFile { path: r.path.clone(), is_dir: r.is_dir })
+                        v.on_right_click(.FileMenu { path: r.path.clone(), is_dir: r.is_dir })
+                        if r.is_dir {
+                            v.icon_styled("twist", if r.is_open { "chevron.down" } else { "chevron.right" }, ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec {}, quiet)
+                            v.icon_styled("icon", "folder", ui.Size { w: 15.0, h: 13.0 }, ui.IconSpec {}, quiet)
+                        } else {
+                            v.spacer("twist", .Fixed(10.0), .Fixed(10.0))
+                            v.icon_styled("icon", "doc", ui.Size { w: 15.0, h: 13.0 }, ui.IconSpec {}, quiet)
+                        }
+                        let room = (FILES - left - 70.0) / 6.6
+                        v.text_box("name", ui.tokens.fit(r.name, std.num.max(room.to_u64(), 6), .Right), .Fill, .Hug, name)
+                        if !r.mark.is_empty() && !r.is_dir {
+                            v.label_styled(r.mark, name)
+                        }
+                    }
+                }
+            }
+            if !under.is_empty() {
+                v.row("path", ui.Box { h: .Fixed(24.0), pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+                    v.label_styled(ui.tokens.fit(under, 36, .Left), small)
+                }
+            }
+        }
+        if m.file_menu is .Some(f) {
+            let entries = file_menu(f.0, f.1)
+            ui.kit.menu_with(mut v, "menu", ui.kit.MenuState { open: true }, entries, DARK, ui.kit.MenuConfig { width: 224.0, dismiss_on_outside: true }, .CloseFileMenu, { i => Msg.FileMenuPick { entry: i.to_u64() } })
+        }
+    }
+}
+
+fn file_menu(path: str, is_dir: bool) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    out.push(.SectionHeader { label: if path.is_empty() { "This folder" } else { ui.tokens.fit(bloovm.files.base(path), 28, .Right) } })
+    if !is_dir {
+        if bloovm.preview.is_page(path) {
+            out.push(.Action { id: "preview", label: "Preview" })
+        }
+        out.push(.Action { id: "edit", label: "Edit" })
+    }
+    out.push(.Action { id: "new", label: "New File…" })
+    out.push(.Action { id: "folder", label: "New Folder…" })
+    out.push(.Action { id: "paste", label: "Paste Path in Terminal" })
+    out.push(.Action { id: "copy", label: "Copy Path" })
+    if !path.is_empty() {
+        out.push(.Action { id: "relative", label: "Copy Relative Path" })
+        out.push(.Action { id: "rename", label: "Rename…" })
+        out.push(.Action { id: "delete", label: "Delete…", destructive: true })
+    }
+    out
+}
+
+fn file_sheets(m: Model, mut v: ui.View<Msg>) {
+    let name = bloovm.files.base(m.file_path)
+    let title = if m.file_verb == "new" { "New file" } else if m.file_verb == "folder" { "New folder" } else { "Rename ${ui.tokens.fit(name, 30, .Right)}" }
+    ui.kit.dialog(mut v, "file-name", m.sheet is .FileName, title, DARK, .CloseSheet) { mut v =>
+        let hint = bloovm.files.name_problem(m.name.value)
+        if hint is .None {
+            v.key(.Enter, ui.Mods {}, .ChangeFile)
+        }
+        v.col("form", ui.Box { gap: 14.0 }) { mut v =>
+            note(mut v, if m.file_verb == "rename" { "Its new name" } else if m.file_path.is_empty() { "Its name, in ${bloovm.files.base(m.files.root)}" } else { "Its name, in ${ui.tokens.fit(m.file_path, 40, .Left)}" })
+            ui.kit.field(mut v, "name", "", m.name, DARK, { move change => Msg.Name(move change) })
+            if !m.name.value.is_empty() && hint is .Some(h) {
+                note(mut v, h)
+            }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost }, DARK, .CloseSheet)
+                main_button(mut v, "do", if m.file_verb == "rename" { "Rename" } else { "Create" }, hint is .Some(_), .ChangeFile)
+            }
+        }
+    }
+    ui.kit.dialog(mut v, "file-delete", m.sheet is .FileDelete, "Delete ${ui.tokens.fit(name, 30, .Right)}?", DARK, .CloseSheet) { mut v =>
+        v.col("form", ui.Box { gap: 14.0 }) { mut v =>
+            note(mut v, "It is gone for good, with all that is in it. A sandbox has no trash.")
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                ui.kit.button(mut v, "keep", "Keep it", ui.kit.ButtonStyle { kind: .Ghost }, DARK, .CloseSheet)
+                ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { kind: .Danger }, DARK, .ChangeFile)
+            }
+        }
+    }
+}
+
+/// All panes of a tab whose path begins with `path`.
+fn panes(m: Model, tab: u64, path: str, mut v: ui.View<Msg>) {
+    let is_down = false
+    for t in m.terms {
+        if t.tab == tab && t.path == path {
+            pane(t, mut v)
+            return
+        }
+        is_down = is_down || (t.tab == tab && t.path.starts_with("${path}t"))
+    }
+    if path.len() > m.terms.len() {
+        return
+    }
+    let room = ui.Box { w: .Fill, h: .Fill }
+    let line = v.style(ui.Style { bg: .Some(tone(.Selected)) })
+    if is_down {
+        v.col("box", room) { mut v =>
+            v.stack("t", room) { mut v => panes(m, tab, "${path}t", mut v) }
+            v.stack("line", ui.Box { w: .Fill, h: .Fixed(bloovm.terms.GAP), style: line }) { mut _v => }
+            v.stack("b", room) { mut v => panes(m, tab, "${path}b", mut v) }
+        }
+    } else {
+        v.row("box", room) { mut v =>
+            v.stack("l", room) { mut v => panes(m, tab, "${path}l", mut v) }
+            v.stack("line", ui.Box { w: .Fixed(bloovm.terms.GAP), h: .Fill, style: line }) { mut _v => }
+            v.stack("r", room) { mut v => panes(m, tab, "${path}r", mut v) }
+        }
+    }
+}
+
+fn pane(t: bloovm.terms.Term, mut v: ui.View<Msg>) {
+    v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => ui.terminal.view_pane(t.pane, mut v) }
+    take_input(t.id, mut v)
+    if t.asks() {
+        // The question lies over the pane as a layer that lets no event through to it. This one, on
+        // top and not to be seen, takes them.
+        let clear = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.stack("cover", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut _v => }
+        take_input(t.id, mut v)
+    }
+}
+
+/// Sends the events of the last box to a terminal.
+fn take_input(id: u64, mut v: ui.View<Msg>) {
+    v.on_input({ move e =>
+        if bloovm.terms.split_wish(e) is .Some(down) {
+            ui.Reply<Msg>.Send(.Split { id, down })
+        } else if bloovm.terms.wants(e) {
+            .Send(.TermInput { id, event: move e })
+        } else {
+            .Pass
+        }
+    })
+}
+
+fn details(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let title = v.style(text(20.0, ui.FACE_SEMIBOLD, .Title))
+    let phase = r.state.phase
+    v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.label_styled(r.config.name, title)
+        ui.kit.badge(mut v, "phase", phase.label(), phase_tone(phase), DARK)
+        note(mut v, if phase is .Ready {
+            "up ${bloovm.model.uptime_text(r.facts.uptime)}"
+        } else {
+            "${r.config.cpus} processors, ${bloovm.model.mib_text(r.config.memory_mib)} memory, ${r.config.disk_gib} GB disk"
+        })
+        v.spacer("space", .Fill, .Fixed(1.0))
+        if phase.is_live() {
+            ui.kit.button(mut v, "shell", "Terminal", ui.kit.ButtonStyle { disabled: !(phase is .Ready) }, DARK, .OpenTerm(r.config.name.clone()))
+            ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { disabled: phase is .Stopping }, DARK, .Stop)
+        } else {
+            ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle { kind: .Ghost }, DARK, .OpenRemove)
+            main_button(mut v, "start", "Start", false, .Start)
+        }
+    }
+    if phase is .Failed {
+        ui.kit.callout(mut v, "failed", .Danger, "The sandbox failed", r.state.detail, DARK)
+    }
+    if phase is .Ready {
+        docker(m, r, mut v)
+        kubernetes(m, r, mut v)
+        programs(m, r, mut v)
+        if !m.pins_settings() {
+            settings(m, r, mut v)
+        }
+    }
+}
+
+/// The sandbox that the main part is about: that of the terminal, or the chosen one.
+fn Model.in_view(m: Model) -> Option<view Row> {
+    if m.term is .Some(id) && m.term_at(id) is .Some(i) {
+        for k in 0..m.rows.len() {
+            if m.rows[k].config.name == m.terms[i].vm {
+                return m.rows.get_view(k)
+            }
+        }
+    }
+    m.current()
+}
+
+/// How full the sandbox is, at the bottom of the window, also below its terminals.
+fn status_bar(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let f = r.facts
+    let look = v.style(ui.Style { bg: .Some(tone(.Sunken)) })
+    v.row("status", ui.Box { h: .Fixed(STATUS_BAR), pad: ui.Insets.xy(16.0, 0.0), gap: if m.width < 900.0 { 14.0 } else { 24.0 }, align: .Center, style: look }) { mut v =>
+        if r.state.phase is .Ready {
+            let w: f32 = if m.width < 780.0 { 0.0 } else if m.width < 900.0 { 32.0 } else { 56.0 }
+            gauge(mut v, "CPU", "${if f.load.is_empty() { "0" } else { f.load.clone() }} of ${r.config.cpus}", load_share(f.load, r.config.cpus), w)
+            gauge(mut v, "Memory", bloovm.model.part_text(f.mem_used, f.mem_total), share(f.mem_used, f.mem_total), w)
+            gauge(mut v, "Disk", bloovm.model.part_text(f.disk_used, f.disk_total), share(f.disk_used, f.disk_total), w)
+        } else {
+            note(mut v, "${r.config.name}: ${r.state.phase.label()}")
+        }
+    }
+}
+
+pub fn share(used: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { std.num.min(used.to_f32() / total.to_f32(), 1.0) }
+}
+
+pub fn load_share(load: str, cpus: u64) -> f32 {
+    let n = std.num.parse_f64(load) ?? 0.0
+    std.num.min(n.to_f32() / std.num.max(cpus, 1).to_f32(), 1.0)
+}
+
+/// A name, a bar and a number, in one line.
+fn gauge(mut v: ui.View<Msg>, label: str, number: str, value: f32, w: f32) {
+    let quiet = v.style(text(11.0, ui.FACE_REGULAR, .Quiet))
+    let strong = v.style(ui.Style { font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, tabular_digits: true }, color: .Some(ink(.Text)) })
+    v.row(label, ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        v.label_styled(label, quiet)
+        if w > 0.0 {
+            ui.kit.meter(mut v, "bar", value, 0.8, 0.92, w, DARK)
+        }
+        v.label_styled(number, strong)
+    }
+}
+
+/// A heading with something at its right, and lines below it.
+fn section(mut v: ui.View<Msg>, key: str, title: str, about: str, head: (mut ui.View<Msg>) -> (), body: (mut ui.View<Msg>) -> ()) {
+    let name = v.style(text(14.0, ui.FACE_SEMIBOLD, .Title))
+    v.col(key, ui.Box {}) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0, h: .Fixed(LINE) }) { mut v =>
+            v.label_styled(title, name)
+            note(mut v, about)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            head(mut v)
+        }
+        ui.kit.divider_h(mut v, "rule", DARK)
+        v.spacer("air", .Fill, .Fixed(4.0))
+        body(mut v)
+    }
+}
+
+/// How something in a list is: at work, at rest, or in need of a look.
+@derive(Copy, Eq)
+enum Health { Good, Idle, Bad }
+
+/// One line of a list: how it is, its name, something about it, and what can be done at the right.
+fn line(mut v: ui.View<Msg>, room: f32, key: str, health: Health, name: str, detail: str, end: (mut ui.View<Msg>) -> ()) {
+    let color = match health {
+        .Good => ink(.Ok)
+        .Idle => ink(.Faint)
+        .Bad => ink(.Warn)
+    }
+    let dot = v.style(ui.Style { bg: .Some(color), radius: 3.0 })
+    let strong = v.style(text(12.5, ui.FACE_MEDIUM, if health is .Idle { .Quiet } else { .Text }))
+    let quiet = v.style(text(12.0, ui.FACE_REGULAR, .Quiet))
+    // In a wide window this leads the eye to the button at the end.
+    let under = v.style(ui.Style { radius: 5.0, hover_bg: .Some(tone(.Raised)) })
+    v.row(key, ui.Box { style: under, h: .Fixed(LINE), gap: 10.0, align: .Center }) { mut v =>
+        v.row("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot }) { mut _v => }
+        if room < NARROW {
+            v.text_box("name", ui.tokens.fit(name, 28, .Middle), .Fill, .Hug, strong)
+        } else {
+            let w = std.num.min(std.num.max(room * 0.3, 210.0), 380.0)
+            v.text_box("name", ui.tokens.fit(name, (w / 7.3).to_u64(), .Middle), .Fixed(w), .Hug, strong)
+            v.text_box("detail", ui.tokens.fit(detail, ((room - w - 260.0) / 6.8).to_u64(), .Middle), .Fill, .Hug, quiet)
+        }
+        end(mut v)
+    }
+}
+
+/// Words at the end of a line, below each other with the words of the buttons there.
+fn said(mut v: ui.View<Msg>, message: str, is_well: bool) {
+    let look = v.style(text(12.0, ui.FACE_REGULAR, if is_well { .Quiet } else { .Warn }))
+    v.row("said", ui.Box { w: .Hug, pad: ui.Insets { right: 8.0 } }) { mut v => v.label_styled(message, look) }
+}
+
+/// The kit's own switch is red when it is on, and tall.
+fn switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style { bg: .Some(if on { ui.Color.from_rgb(0x2563eb, 1.0) } else { ink(.Faint) }), radius: 9.0 })
+    let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 7.0 })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), font: ui.Font { size_pt: 1.0 }, radius: 9.0 })
+    v.stack(key, ui.Box { w: .Fixed(32.0), h: .Fixed(18.0), style: track }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(2.0), justify: if on { .End } else { .Start } }) { mut v =>
+            v.row("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) { mut _v => }
+        }
+        v.button_box("press", label, ui.Sizing.Fill, ui.Sizing.Fill, clear, move msg)
+        v.describe_switch(on)
+    }
+}
+
+/// Opens a port of the sandbox in the browser, or tells why it is not there.
+fn link(mut v: ui.View<Msg>, p: bloovm.model.Forward, is_short: bool) {
+    if p.open {
+        ui.kit.button(mut v, "open-${p.port}", if is_short { ":${p.port}" } else { "localhost:${p.port}" }, ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, DARK, .OpenPort(p.port))
+    } else {
+        said(mut v, p.reason(), false)
+    }
+}
+
+fn note(mut v: ui.View<Msg>, message: str) {
+    let quiet = v.style(text(12.0, ui.FACE_REGULAR, .Quiet))
+    v.label_styled(message, quiet)
+}
+
+fn docker(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let f = r.facts
+    let n = f.containers.len()
+    let running = f.containers.filter(|c| c.state == "running").len()
+    let on = m.docker_on(r)
+    let is_ready = on && f.docker is .Ready
+    let about = if !on { "Off" } else if !is_ready { "Starting" } else if n == 0 { "" } else { "$running of $n running" }
+    section(mut v, "docker", "Containers", about, { mut v => switch(mut v, "switch", "Docker", on, .Docker) }, { mut v =>
+        // Always a line, so that the buttons below don't move away under the pointer.
+        if n == 0 || !on {
+            v.row("none", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v =>
+                note(mut v, if !on { "Docker, for docker run and docker compose up in here and on this Mac." } else if is_ready { "None yet. Open a terminal and use docker run or docker compose up." } else { "This takes a moment." })
+            }
+            return
+        }
+        for c in f.containers {
+            let ports = [p.clone() for p in f.forwards if f.owner(p.port) == c.name]
+            line(mut v, m.room(), c.id, if !c.is_well() { .Bad } else if c.state == "running" { .Good } else { .Idle }, c.name, bloovm.model.short_image(c.image), { mut v =>
+                said(mut v, ui.tokens.fit(c.status.replace(" (healthy)", ""), 34, .Right), c.is_well())
+                // So that the states stand below each other.
+                v.row("ports", ui.Box { w: if ports.len() > 1 || ports.any(|p| !p.open) { .Hug } else { .Fixed(112.0) }, justify: .End }) { mut v =>
+                    for p in ports {
+                        link(mut v, p, ports.len() > 1)
+                    }
+                }
+            })
+        }
+    })
+}
+
+fn kubernetes(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let f = r.facts
+    let on = m.k3s_on(r)
+    let is_ready = on && f.k3s is .Ready
+    let about = if !on { "Off" } else if is_ready { "" } else { "Starting" }
+    section(mut v, "k3s", "Kubernetes", about, { mut v => switch(mut v, "switch", "Kubernetes", on, .K3s) }, { mut v =>
+        if !is_ready {
+            v.row("none", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v =>
+                note(mut v, if on { "This takes a moment." } else { "k3s uses the same images as Docker, so what you build runs as a pod at once." })
+            }
+            return
+        }
+        let known = f.has_requests
+        let running = f.pods.filter(|p| p.status == "Running").len()
+        let done = f.pods.filter(|p| p.is_done()).len()
+        let ill = f.pods.len() - running - done
+        if m.room() < NARROW {
+            v.row("summary", ui.Box { gap: 28.0, pad: ui.Insets { top: 6.0, bottom: 6.0 } }) { mut v =>
+                figure(mut v, "Pods", if ill > 0 { "$running of ${running + ill} running" } else { "$running running, $done done" })
+                figure(mut v, "CPU requested", if known { "${bloovm.model.cpu_text(f.cpu_requested)} of ${r.config.cpus}" } else { "-" })
+            }
+            v.row("summary-2", ui.Box { gap: 28.0, pad: ui.Insets { top: 6.0, bottom: 6.0 } }) { mut v =>
+                figure(mut v, "Memory requested", if known { bloovm.model.part_text(f.mem_requested, f.mem_total) } else { "-" })
+                figure(mut v, "Disk requested", if known { bloovm.model.part_text(f.disk_requested, f.disk_total) } else { "-" })
+            }
+        } else {
+            v.row("summary", ui.Box { gap: 28.0, pad: ui.Insets { top: 6.0, bottom: 6.0 } }) { mut v =>
+                figure(mut v, "Pods", if ill > 0 { "$running of ${running + ill} running" } else { "$running running, $done done" })
+                figure(mut v, "CPU requested", if known { "${bloovm.model.cpu_text(f.cpu_requested)} of ${r.config.cpus}" } else { "-" })
+                figure(mut v, "Memory requested", if known { bloovm.model.part_text(f.mem_requested, f.mem_total) } else { "-" })
+                figure(mut v, "Disk requested", if known { bloovm.model.part_text(f.disk_requested, f.disk_total) } else { "-" })
+            }
+        }
+        services(m, r, mut v)
+    })
+}
+
+/// A number of a summary.
+fn figure(mut v: ui.View<Msg>, label: str, number: str) {
+    let strong = v.style(text(12.5, ui.FACE_MEDIUM, .Text))
+    v.col(label, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        note(mut v, label)
+        v.label_styled(number, strong)
+    }
+}
+
+/// How a port of a service is reached from the Mac, if it is or should be.
+fn way_to(f: bloovm.model.Facts, s: bloovm.model.KubeService) -> Option<bloovm.model.Forward> {
+    if s.is_reachable() {
+        let port = if s.local > 0 { s.local } else { s.port }
+        for p in f.forwards {
+            if p.port == port {
+                return .Some(p.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Pods and services by namespace, as a cluster can have hundreds of them.
+fn services(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let f = r.facts
+    let all = bloovm.model.spaces(f, m.find.value)
+    let is_small = f.pods.len() + f.services.len() <= SMALL_CLUSTER
+    if !is_small {
+        v.row("find", ui.Box { h: .Fixed(42.0), gap: 10.0, align: .Center }) { mut v =>
+            v.row("label", ui.Box { w: .Fill }) { mut v => note(mut v, if all.is_empty() { "No pod or service has that in its name" } else { "Namespaces" }) }
+            note(mut v, "Find")
+            v.row("box", ui.Box { w: .Fixed(200.0) }) { mut v =>
+                ui.kit.field(mut v, "find-field", "", m.find, DARK, { move change => Msg.Find(move change) })
+            }
+        }
+    }
+    // Side by side, as most of them stay closed. What is found is open, so it has the full width.
+    let room = m.room()
+    let columns: u64 = if !m.find.value.is_empty() || all.len() == 1 { 1 } else if room >= 1180.0 { 4 } else if room >= WIDE { 3 } else if room >= NARROW { 2 } else { 1 }
+    let w = (room - SPACE_GAP * (columns - 1).to_f32()) / columns.to_f32()
+    let first: u64 = 0
+    while first < all.len() {
+        let end = std.num.min(first + columns, all.len())
+        v.row("spaces-$first", ui.Box { gap: SPACE_GAP }) { mut v =>
+            for i in first..end {
+                space_cell(f, all[i], m.is_open(all[i].name, is_small), w, mut v)
+            }
+        }
+        for i in first..end {
+            if m.is_open(all[i].name, is_small) {
+                space_body(m, f, all[i], columns > 1, mut v)
+            }
+        }
+        first = end
+    }
+}
+
+/// Everything found is open. Else a small cluster starts open and a large one closed.
+fn Model.is_open(m: Model, space: str, is_small: bool) -> bool { !m.find.value.is_empty() || m.flipped.contains(space) != is_small }
+
+fn space_cell(f: bloovm.model.Facts, s: bloovm.model.Space, is_open: bool, w: f32, mut v: ui.View<Msg>) {
+    let quiet = v.style(text(12.0, ui.FACE_REGULAR, .Quiet))
+    let strong = v.style(text(12.5, ui.FACE_MEDIUM, .Text))
+    let look = v.style(ui.Style { radius: 5.0, bg: if is_open { .Some(tone(.Raised)) } else { .None }, hover_bg: .Some(tone(.Raised)) })
+    v.row("space-${s.name}", ui.Box { w: .Fixed(w), h: .Fixed(LINE), gap: 6.0, align: .Center, style: look }) { mut v =>
+        v.on_click(.ToggleSpace(s.name.clone()))
+        v.icon_styled("twist", if is_open { "chevron.down" } else { "chevron.right" }, ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec {}, quiet)
+        v.text_box("name", ui.tokens.fit(s.name, std.num.max((w - 155.0) / 7.4, 8.0).to_u64(), .Middle), .Fill, .Hug, strong)
+        if s.services.any(|g| g.ports.any(|p| way_to(f, p) is .Some(w) && w.open)) {
+            let dot = v.style(ui.Style { bg: .Some(ink(.Ok)), radius: 3.0 })
+            v.row("on-mac", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot }) { mut _v => }
+        }
+        if s.ill() > 0 { said(mut v, "${s.ill()} not running", false) } else { said(mut v, s.summary(), true) }
+    }
+}
+
+/// The services and pods of an open namespace, below its line of namespaces.
+fn space_body(m: Model, f: bloovm.model.Facts, s: bloovm.model.Space, is_named: bool, mut v: ui.View<Msg>) {
+    v.col("in-${s.name}", ui.Box { pad: ui.Insets { left: 16.0, bottom: 6.0 } }) { mut v =>
+        if is_named {
+            v.row("title", ui.Box { h: .Fixed(LINE), align: .End, pad: ui.Insets { bottom: 5.0 } }) { mut v => note(mut v, s.name) }
+        }
+        for g in s.services {
+            let is_on = g.ports.any(|p| way_to(f, p) is .Some(w) && w.open)
+            line(mut v, m.room(), "service-${g.name}", if is_on { .Good } else { .Idle }, g.name, if g.ports.len() > 1 && g.ports.any(|p| way_to(f, p) is .Some(w) && !w.open) { "" } else { g.about() }, { mut v =>
+                if g.ports.any(|p| !(way_to(f, p) is .Some(w) && w.open)) && g.ports.len() > 1 {
+                    note(mut v, "Forward")
+                }
+                v.row("ports", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                    for p in g.ports {
+                        v.row("port-${p.port}", ui.Box { w: .Hug, align: .Center }) { mut v => port_of(m, f, p, g.ports.len() > 1, mut v) }
+                    }
+                }
+            })
+        }
+        // Those that need a look come first.
+        let pods = [p.clone() for p in s.pods if !p.is_well()]
+        let well = [p.clone() for p in s.pods if p.is_well()]
+        pods.append_move(move well)
+        for p in pods {
+            line(mut v, m.room(), "pod-${p.name}", if !p.is_well() { .Bad } else if p.is_done() { .Idle } else { .Good }, p.name, "pod", { mut v => said(mut v, p.status, p.is_well()) })
+        }
+    }
+}
+
+/// The link of a port of a service and the button that closes it, or one that gives it a port on the Mac.
+fn port_of(m: Model, f: bloovm.model.Facts, s: bloovm.model.KubeService, is_short: bool, mut v: ui.View<Msg>) {
+    let wish = "${s.name}:${s.port}"
+    let is_busy = m.forward_wish is .Some(w) && w == wish
+    let is_on = false
+    if way_to(f, s) is .Some(p) {
+        is_on = p.open || s.local > 0
+        link(mut v, p, false)
+    }
+    if s.local > 0 {
+        ui.kit.icon_button(mut v, "stop", "Stop forwarding ${s.name}", "xmark", .Sm, .Ghost, DARK, .Forward { service: wish.clone(), on: false })
+    } else if !is_on {
+        ui.kit.button(mut v, "forward", if is_busy { "Opening" } else if is_short { ":${s.port}" } else { "Forward" }, ui.kit.ButtonStyle { size: .Sm, kind: .Ghost, disabled: is_busy }, DARK, .Forward { service: wish.clone(), on: true })
+    }
+}
+
+/// Ports that neither a container nor a service has.
+fn programs(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let f = r.facts
+    let mine = [p.clone() for p in f.forwards if !f.containers.any(|c| c.name == f.owner(p.port)) && !f.services.any(|s| s.name == f.owner(p.port))]
+    if mine.is_empty() {
+        return
+    }
+    section(mut v, "programs", "Other ports", "", { mut _v => }, { mut v =>
+        for p in mine {
+            line(mut v, m.room(), "port-${p.port}", if p.open { .Good } else { .Bad }, if f.owner(p.port).is_empty() { "Port ${p.port}" } else { f.owner(p.port) }, "", { mut v => link(mut v, p, false) })
+        }
+    })
+}
+
+/// True if docker of this Mac uses the sandbox by default, and kubectl too if it has k3s.
+fn Model.is_default(m: Model, r: Row) -> bool {
+    let own = bloovm.default.context(r.config.name)
+    m.docker_now == own && (m.kube_now == own || !(r.facts.k3s is .Ready))
+}
+
+fn settings(m: Model, r: Row, mut v: ui.View<Msg>) {
+    let wide = m.room() >= WIDE
+    section(mut v, "settings", "Settings", "", { mut _v => }, { mut v =>
+        if wide {
+            v.row("beside", ui.Box { gap: 36.0 }) { mut v => all_settings(m, r, true, mut v) }
+        } else {
+            all_settings(m, r, false, mut v)
+        }
+    })
+}
+
+fn all_settings(m: Model, r: Row, wide: bool, mut v: ui.View<Msg>) {
+    let ready = v.style(text(12.0, ui.FACE_MEDIUM, .Ok))
+    let explains = m.room() >= NARROW
+    setting(mut v, wide, "default", "Default on this Mac", if explains { "docker, kubectl everywhere" } else { "" }, { mut v =>
+        if m.is_default(r) {
+            v.label_styled("Default", ready)
+        } else {
+            ui.kit.button(mut v, "make", "Make default", ui.kit.ButtonStyle { size: .Sm, disabled: m.awaits_default is .Some(_) }, DARK, .MakeDefault)
+        }
+    })
+    setting(mut v, wide, "copy", "One terminal only", if explains { "only where you paste it" } else { "" }, { mut v =>
+        ui.kit.button(mut v, "shell", "Copy shell setup", ui.kit.ButtonStyle { size: .Sm }, DARK, .CopyEnv)
+    })
+    let about = if r.config.identity { "On: programs here can log in as you" } else { "Use yours here. Keys stay on this Mac" }
+    setting(mut v, wide, "identity", "SSH keys and git", if explains { about } else { "" }, { mut v =>
+        switch(mut v, "switch", "SSH keys and git settings", r.config.identity, .Identity(!r.config.identity))
+    })
+}
+
+/// A name, what it does, and its control: in one line, or as a column beside others.
+fn setting(mut v: ui.View<Msg>, wide: bool, key: str, name: str, about: str, end: (mut ui.View<Msg>) -> ()) {
+    let strong = v.style(text(12.5, ui.FACE_MEDIUM, .Text))
+    let quiet = v.style(text(12.0, ui.FACE_REGULAR, .Quiet))
+    v.row(key, ui.Box { h: .Fixed(if wide { 40.0 } else { 30.0 }), gap: 10.0, align: .Center }) { mut v =>
+        if wide {
+            v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("name", name, .Fill, .Hug, strong)
+                v.text_box("about", about, .Fill, .Hug, quiet)
+            }
+        } else {
+            v.text_box("name", name, .Fixed(150.0), .Hug, strong)
+            v.text_box("about", about, .Fill, .Hug, quiet)
+        }
+        end(mut v)
+    }
+}
+
+fn create_sheet(m: Model, mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "create", m.sheet is .Create, "New sandbox", DARK, .CloseSheet) { mut v =>
+        let hint = bloovm.model.name_problem(m.name.value)
+        v.col("form", ui.Box { gap: 14.0 }) { mut v =>
+            note(mut v, "Name: a-z, 0-9 and -")
+            ui.kit.field(mut v, "name", "", m.name, DARK, { move change => Msg.Name(move change) })
+            note(mut v, "Processors")
+            ui.kit.segments(mut v, "cpus", ["2", "4", "6", "8"], m.cpus, 300.0, DARK, { i => Msg.Cpus(i) })
+            note(mut v, "Memory, at most")
+            ui.kit.segments(mut v, "memory", ["2 GB", "4 GB", "8 GB", "16 GB"], m.memory, 300.0, DARK, { i => Msg.Memory(i) })
+            if !m.name.value.is_empty() && hint is .Some(h) {
+                note(mut v, h)
+            }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost }, DARK, .CloseSheet)
+                main_button(mut v, "create", "Create and start", hint is .Some(_), .Create)
+            }
+        }
+    }
+}
+
+fn remove_sheet(m: Model, mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "remove", m.sheet is .Remove, "Remove ${m.selected}?", DARK, .CloseSheet) { mut v =>
+        v.col("form", ui.Box { gap: 14.0 }) { mut v =>
+            note(mut v, "Its disk is deleted, with all containers, images and volumes.")
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                ui.kit.button(mut v, "keep", "Keep it", ui.kit.ButtonStyle { kind: .Ghost }, DARK, .CloseSheet)
+                ui.kit.button(mut v, "delete", "Remove", ui.kit.ButtonStyle { kind: .Danger }, DARK, .Remove)
+            }
+        }
+    }
+}
+
+// ---- Changing
+
+/// Reads everything again from the disk.
+pub fn refresh(mut m: Model) needs { std.sys.Env, std.sys.Fs } {
+    m.has_image = bloovm.host.has_image()
+    m.is_building = bloovm.image.is_building()
+    if m.awaits_image && !m.is_building {
+        // The process that makes the image tells its problem at the end of its log.
+        let log = std.sys.Fs.read_text(bloovm.image.log_path()) ?? ""
+        if m.has_image {
+            m.awaits_image = false
+        } else if log.contains("bloovm: ") {
+            m.awaits_image = false
+            let at = log.find("bloovm: ") catch { _ => 0 }
+            m.problem = log[at + 8..].trim().clone()
+        }
+    }
+    let (docker_now, kube_now) = bloovm.default.current()
+    m.docker_now = docker_now
+    m.kube_now = kube_now
+    if m.awaits_default is .Some(n) {
+        // The process says at its end how it went.
+        let log = std.sys.Fs.read_text("${bloovm.host.dir_of(n)}/default.log") ?? ""
+        if log.starts_with("bloovm: ") {
+            m.problem = log[8..].trim().clone()
+        }
+        if !log.is_empty() || !bloovm.host.is_supervised(n) {
+            m.awaits_default = .None
+        }
+    }
+    if m.forward_wish is .Some(w) {
+        m.forward_age += 1
+        let log = std.sys.Fs.read_text("${bloovm.host.dir_of(m.selected)}/forward.log") ?? ""
+        let is_done = m.current() is .Some(r) && r.facts.services.any(|s| s.local > 0 && "${s.name}:${s.port}" == w)
+        if log.starts_with("bloovm: ") {
+            m.problem = log[8..].trim().clone()
+        }
+        if is_done || log.starts_with("bloovm: ") || m.forward_age > 10 {
+            m.forward_wish = .None
+        }
+    }
+    if m.awaits_identity is .Some(n) {
+        let log = std.sys.Fs.read_text("${bloovm.host.dir_of(n)}/identity.log") ?? ""
+        if log.starts_with("bloovm: ") {
+            m.problem = log[8..].trim().clone()
+        } else if log.contains("has no key") {
+            m.problem = log.trim().clone()
+        }
+        if !log.is_empty() {
+            m.awaits_identity = .None
+        }
+    }
+    let rows: Vec<Row> = []
+    for n in bloovm.host.names() {
+        let c = bloovm.host.config(n) catch { _ => continue }
+        rows.push(Row { config: move c, state: bloovm.host.state(n), facts: bloovm.host.facts(n) })
+    }
+    m.rows = move rows
+    if m.current() is .None {
+        m.selected = if m.rows.is_empty() { "" } else { m.rows[0].config.name.clone() }
+    }
+    // The wish is over when the guest agrees, or after a while.
+    m.wish_age += 1
+    let is_met = m.k3s_wish is .Some(w) && m.current() is .Some(r) && r.config.name == w.0 && w.1 != (r.facts.k3s is .Off)
+    if is_met || m.wish_age > 20 {
+        m.k3s_wish = .None
+    }
+    let is_docker_met = m.docker_wish is .Some(w) && m.current() is .Some(r) && r.config.name == w.0 && w.1 != (r.facts.docker is .Off)
+    if is_docker_met || m.wish_age > 20 {
+        m.docker_wish = .None
+    }
+}
+
+/// Carries out what the person asked for.
+pub fn act(mut m: Model, mut live: bloovm.terms.Live, move msg: Msg) needs { bloovm.terms.Desk } fails { bloovm.host.Problem } {
+    let name = m.selected.clone()
+    match move msg {
+        .Tick => {}
+        .Select(n) => {
+            m.selected = n
+            m.term = .None
+        }
+        .MakeImage => {
+            bloovm.host.delete_file(bloovm.image.log_path())
+            bloovm.host.spawn_self(["image"], bloovm.image.log_path())?
+            m.awaits_image = true
+        }
+        .OpenCreate => {
+            m.name = ui.TextField {}
+            m.sheet = .Create
+        }
+        .OpenRemove => m.sheet = .Remove
+        .CloseSheet => {
+            m.sheet = .None
+            m.wants_focus = true
+        }
+        .Name(change) => { let _ = m.name.apply_change(change) }
+        .Cpus(i) => m.cpus = i
+        .Memory(i) => m.memory = i
+        .Create => {
+            let c = bloovm.model.Config { name: m.name.value.clone(), cpus: CPUS[m.cpus], memory_mib: MEMORY[m.memory] }
+            bloovm.host.create(c)?
+            m.selected = c.name.clone()
+            m.sheet = .None
+            bloovm.host.start(c.name)?
+        }
+        .Remove => {
+            m.sheet = .None
+            bloovm.host.remove(name)?
+        }
+        .Start => bloovm.host.start(name)?
+        .Stop => bloovm.host.stop(name)?
+        .OpenTerm(vm) => {
+            let t = bloovm.terms.blank(m.next_term, vm, bloovm.terms.next_number(m.terms, vm))
+            let (w, h) = m.pane()
+            t.start(mut live, w, h)?
+            m.next_term += 1
+            m.term = .Some(t.id)
+            m.selected = vm
+            m.terms.push(move t)
+        }
+        .ShowTerm(id) => {
+            if m.term_at(id) is .Some(i) {
+                m.selected = m.terms[i].vm.clone()
+                use_term(mut m, i)
+            }
+        }
+        .CloseTerm(id) => {
+            if m.term_at(id) is .Some(i) {
+                let _ = m.terms[i].end(mut live, true)
+                drop_term(mut m, i)
+            }
+        }
+        .CloseTab(tab) => {
+            let i: u64 = 0
+            while i < m.terms.len() {
+                if m.terms[i].tab == tab {
+                    let _ = m.terms[i].end(mut live, true)
+                    drop_term(mut m, i)
+                } else {
+                    i += 1
+                }
+            }
+        }
+        .Split { id, down } => {
+            let .Some(i) = m.term_at(id) else { return }
+            let (w, h) = m.pane()
+            let from = m.terms[i].path.clone()
+            let path = "$from${if down { "b" } else { "r" }}"
+            let (width, height) = bloovm.terms.size_at(path, w, h)
+            if width < 120.0 || height < 60.0 {
+                fail bloovm.host.problem("This terminal is too small to split. Make the window larger, or open another one with: New terminal")
+            }
+            let t = bloovm.terms.blank(m.next_term, m.terms[i].vm, m.terms[i].number)
+            t.tab = m.terms[i].tab
+            t.path = path
+            t.start(mut live, width, height)?
+            m.next_term += 1
+            m.terms[i].path = bloovm.terms.sibling(t.path)
+            m.terms.push(move t)
+            use_term(mut m, m.terms.len() - 1)
+            m.lay_out()
+        }
+        .TermInput { id, event } => {
+            if m.term_at(id) is .Some(i) {
+                let has_keys = event.kind is .Focus | .Down { .. }
+                if has_keys && m.term is .Some(_) {
+                    use_term(mut m, i)
+                }
+                m.terms[i].input(mut live, event)
+            }
+        }
+        .ToggleFiles => {
+            m.shows_files = !m.shows_files
+            m.wants_focus = true
+            m.files_at = ""
+            m.lay_out()
+        }
+        .RefreshFiles => {
+            m.files_at = ""
+            m.wants_focus = true
+        }
+        .PickFile { path, is_dir } => {
+            if is_dir {
+                m.files.toggle(path)
+                m.files_at = ""
+                m.wants_focus = true
+            } else if bloovm.preview.is_page(path) {
+                open_page(mut m, m.files.vm.clone(), m.files.full(path))?
+            } else {
+                edit_file(mut m, mut live, path)?
+            }
+        }
+        .AnswerClipboard(is_yes) => {
+            if m.term is .Some(id) && m.term_at(id) is .Some(i) {
+                m.terms[i].answer(mut live, is_yes)
+            }
+            m.wants_focus = true
+        }
+        .ReloadPreview => if m.preview is .Some(p) {
+            open_page(mut m, p.vm.clone(), p.path.clone())?
+        }
+        .EditPreview => if m.preview is .Some(p) {
+            let (vm, path) = (p.vm.clone(), p.path.clone())
+            m.preview = .None
+            edit_full(mut m, mut live, vm, path)?
+        }
+        .ClosePreview => {
+            m.preview = .None
+            m.wants_focus = true
+        }
+        .FileMenu { path, is_dir } => m.file_menu = .Some((path, is_dir))
+        .CloseFileMenu => {
+            m.file_menu = .None
+            m.wants_focus = true
+        }
+        .FileMenuPick(entry) => pick_file(mut m, mut live, entry)?
+        .ChangeFile => {
+            let name = m.name.value.clone()
+            m.sheet = .None
+            m.wants_focus = true
+            let old = m.files.full(m.file_path)
+            let (path, to) = if m.file_verb == "rename" {
+                (old.clone(), m.files.full(bloovm.files.join(bloovm.files.parent(m.file_path), name)))
+            } else if m.file_verb == "delete" {
+                (old.clone(), "")
+            } else {
+                (m.files.full(bloovm.files.join(m.file_path, name)), "")
+            }
+            let log = "${bloovm.host.dir_of(m.files.vm)}/file.log"
+            bloovm.host.delete_file(log)
+            bloovm.host.spawn_self(["_file", m.files.vm.clone(), m.file_verb.clone(), path.clone(), to], log)?
+            m.awaits_file = .Some(path)
+        }
+        .Hide => m.is_shown = false
+        .Output => {}
+        .Docker => {
+            let on = if m.current() is .Some(r) { !m.docker_on(r) } else { false }
+            bloovm.host.spawn_self(["docker", name.clone(), if on { "on" } else { "off" }], "${bloovm.host.dir_of(name)}/docker.log")?
+            m.docker_wish = .Some((name, on))
+            m.wish_age = 0
+        }
+        .K3s => {
+            let on = if m.current() is .Some(r) { !m.k3s_on(r) } else { false }
+            bloovm.host.spawn_self(["k3s", name.clone(), if on { "on" } else { "off" }], "${bloovm.host.dir_of(name)}/k3s.log")?
+            m.k3s_wish = .Some((name, on))
+            m.wish_age = 0
+        }
+        .Forward { service, on } => {
+            let log = "${bloovm.host.dir_of(name)}/forward.log"
+            bloovm.host.delete_file(log)
+            let args: Vec<str> = ["forward", name.clone(), service.clone()]
+            if !on {
+                args.push("off")
+            }
+            bloovm.host.spawn_self(args, log)?
+            m.forward_wish = if on { .Some(service) } else { .None }
+            m.forward_age = 0
+        }
+        .Identity(on) => {
+            let log = "${bloovm.host.dir_of(name)}/identity.log"
+            bloovm.host.delete_file(log)
+            bloovm.host.spawn_self(["identity", name.clone(), if on { "on" } else { "off" }], log)?
+            m.awaits_identity = .Some(name.clone())
+        }
+        .CopyEnv => bloovm.host.copy(bloovm.host.exports(name))?
+        .MakeDefault => {
+            let log = "${bloovm.host.dir_of(name)}/default.log"
+            bloovm.host.delete_file(log)
+            bloovm.host.spawn_self(["default", name.clone()], log)?
+            m.awaits_default = .Some(name.clone())
+        }
+        .OpenPort(port) => bloovm.host.tool("/usr/bin/open", ["http://localhost:$port"])?
+        .ClearProblem => m.problem = ""
+        .Find(change) => { let _ = m.find.apply_change(change) }
+        .ToggleSpace(space) => {
+            if m.flipped.contains(space) {
+                m.flipped = [x.clone() for x in m.flipped if x != space]
+            } else {
+                m.flipped.push(space)
+            }
+        }
+    }
+}
+
+/// Opens a file in the editor, in a terminal of its own, or shows the one that has it.
+fn edit_file(mut m: Model, mut live: bloovm.terms.Live, path: str) needs { bloovm.terms.Desk } fails { bloovm.host.Problem } {
+    edit_full(mut m, mut live, m.files.vm.clone(), m.files.full(path))?
+}
+
+/// Has a file fetched, to be shown over the terminal that is open now.
+fn open_page(mut m: Model, vm: str, path: str) needs { bloovm.terms.Desk } fails { bloovm.host.Problem } {
+    let .Some(id) = m.term else { return }
+    let .Some(i) = m.term_at(id) else { return }
+    let tab = m.terms[i].tab
+    if m.next_preview == 1 {
+        // Pages of an earlier window.
+        std.sys.Fs.remove_tree("${bloovm.host.dir_of(vm)}/preview") catch { _ => {} }
+    }
+    let n = m.next_preview
+    m.next_preview += 1
+    m.preview = .Some(bloovm.preview.Preview { tab, vm: vm.clone(), path: path.clone(), number: n })
+    std.sys.Fs.remove_tree(bloovm.preview.folder(vm, n)) catch { _ => {} }
+    bloovm.host.spawn_self(["_preview", vm.clone(), "$n", path.clone()], "${bloovm.host.dir_of(vm)}/files.log")?
+}
+
+/// A click on a link of a page.
+fn follow(mut m: Model, mut live: bloovm.terms.Live, link: str) needs { bloovm.terms.Desk } fails { bloovm.host.Problem } {
+    let (vm, from) = match m.preview {
+        .Some(p) => (p.vm.clone(), p.path.clone())
+        .None => return
+    }
+    if link.starts_with("https://") || link.starts_with("http://") {
+        bloovm.host.tool("/usr/bin/open", [link.clone()])?
+    } else if link.starts_with("bloovm:") {
+        let path = bloovm.preview.target(from, link[7..])
+        if bloovm.preview.is_page(path) {
+            open_page(mut m, vm, path)?
+        } else if !path.is_empty() {
+            edit_full(mut m, mut live, vm, path)?
+        }
+    }
+}
+
+/// Sees whether the page is there.
+fn look_at_page(mut m: Model) needs { std.sys.Fs, std.sys.Env } {
+    let tabs = [t.tab for t in m.terms]
+    if m.preview is .Some(p) && !tabs.contains(p.tab) {
+        m.preview = .None
+    }
+    let next: Option<bloovm.preview.Preview> = .None
+    if m.preview is .Some(p) && !p.is_ready {
+        let dir = bloovm.preview.folder(p.vm, p.number)
+        let problem = std.sys.Fs.read_text("$dir/problem") ?? ""
+        if !problem.is_empty() || bloovm.host.exists("$dir/index.html") {
+            next = .Some(bloovm.preview.Preview { tab: p.tab, vm: p.vm.clone(), path: p.path.clone(), number: p.number, is_ready: true, problem })
+        }
+    }
+    if next is .Some(_) {
+        m.preview = move next
+    }
+}
+
+/// Lays the page over the window, or takes it away while something else is in front.
+fn show_page(m: Model, mut told: str) needs { bloovm.preview.Web, std.sys.Env } {
+    let dir = ""
+    if m.previewed() is .Some(p) && p.is_ready && p.problem.is_empty() && m.sheet is .None {
+        dir = bloovm.preview.folder(p.vm, p.number)
+    }
+    let (w, h) = m.pane()
+    // A message at the bottom stays to be read.
+    let low: f32 = if m.problem.is_empty() { 0.0 } else { 90.0 }
+    let now = "$dir $w $h $low"
+    if now != told {
+        bloovm.preview.Web.show(std.bytes.of_str(dir).view_of(), SIDE.to_f64(), (TERM_HEAD + PAGE_HEAD).to_f64(), w.to_f64(), std.num.max(h - PAGE_HEAD - low, 1.0).to_f64())
+        told = now
+    }
+}
+
+fn edit_full(mut m: Model, mut live: bloovm.terms.Live, vm: str, full: str) needs { bloovm.terms.Desk } fails { bloovm.host.Problem } {
+    for i in 0..m.terms.len() {
+        if m.terms[i].vm == vm && m.terms[i].file == full && m.terms[i].is_live() {
+            use_term(mut m, i)
+            m.wants_focus = true
+            return
+        }
+    }
+    act(mut m, mut live, .OpenTerm(vm.clone()))?
+    let i = m.terms.len() - 1
+    m.terms[i].edit(full, m.files.root)
+}
+
+/// Does what was chosen in the menu of a file.
+fn pick_file(mut m: Model, mut live: bloovm.terms.Live, entry: u64) needs { bloovm.terms.Desk } fails { bloovm.host.Problem } {
+    let (path, is_dir) = match m.file_menu {
+        .Some(f) => (f.0.clone(), f.1)
+        .None => return
+    }
+    let entries = file_menu(path, is_dir)
+    m.file_menu = .None
+    if entry >= entries.len() {
+        return
+    }
+    let verb = if entries[entry] is .Action { id, .. } { id.clone() } else { "" }
+    let full = m.files.full(path)
+    m.wants_focus = true
+    match verb {
+        "copy" => bloovm.host.copy(full)?
+        "preview" => open_page(mut m, m.files.vm.clone(), full)?
+        "edit" => edit_file(mut m, mut live, path)?
+        "relative" => bloovm.host.copy(path)?
+        "paste" => {
+            if m.term is .Some(t) && m.term_at(t) is .Some(i) {
+                m.terms[i].put(mut live, bloovm.files.quoted(full))
+            }
+        }
+        "new" | "folder" | "rename" => {
+            m.file_path = if verb == "rename" || is_dir { path.clone() } else { bloovm.files.parent(path) }
+            m.name = ui.TextField { value: if verb == "rename" { bloovm.files.base(path) } else { "" } }
+            m.name.select_all()
+            m.file_verb = verb
+            m.sheet = .FileName
+        }
+        "delete" => {
+            m.file_path = path
+            m.file_verb = verb
+            m.sheet = .FileDelete
+        }
+        _ => {}
+    }
+}
+
+/// Takes the answers about files that came, and asks again: at once for another folder, else after 3 seconds.
+fn look_at_files(mut m: Model, mut live: bloovm.terms.Live) needs { bloovm.terms.Desk } {
+    if m.awaits_file is .Some(changed) {
+        let path = changed.clone()
+        let log = std.sys.Fs.read_text("${bloovm.host.dir_of(m.files.vm)}/file.log") ?? ""
+        if log.ends_with("\n") {
+            m.awaits_file = .None
+            m.files_at = ""
+            if log.starts_with("bloovm: ") {
+                m.problem = log[8..].trim().clone()
+            } else if m.file_verb == "new" {
+                try { edit_file(mut m, mut live, bloovm.files.join(m.file_path, bloovm.files.base(path)))? } catch {
+                    bloovm.host.Problem { text } => m.problem = text
+                }
+            }
+        }
+    }
+    if !m.shows_files || !m.is_shown {
+        return
+    }
+    let .Some(id) = m.term else { return }
+    let .Some(i) = m.term_at(id) else { return }
+    let vm = m.terms[i].vm.clone()
+    if m.files.vm != vm {
+        m.files = bloovm.files.Tree { vm: vm.clone(), asked: m.files.asked, got: m.files.asked }
+        m.files_at = ""
+    }
+    let dir = bloovm.host.dir_of(vm)
+    if m.files.asked != m.files.got {
+        let answer = std.sys.Fs.read_text("$dir/files.txt") ?? ""
+        let mark = "${m.files.asked}\n"
+        if answer.starts_with(mark) {
+            m.files.got = m.files.asked
+            m.files.take(answer[mark.len()..].clone())
+        } else if m.files.age < 20 {
+            return
+        }
+    }
+    let cwd = m.terms[i].cwd()
+    if m.files_at == cwd && m.files.age < 3 {
+        return
+    }
+    if m.files.asked == 0 {
+        // The numbers of an earlier window are of no use.
+        bloovm.host.delete_file("$dir/files.txt")
+    }
+    m.files.asked += 1
+    m.files.age = 0
+    m.files_at = cwd.clone()
+    let args: Vec<str> = ["_files", vm, "${m.files.asked}", cwd]
+    for p in m.files.open {
+        args.push(p.clone())
+    }
+    bloovm.host.spawn_self(args, "$dir/files.log") catch { bloovm.host.Problem { .. } => {} }
+}
+
+pub fn update(mut m: Model, mut live: bloovm.terms.Live, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { bloovm.terms.Desk } {
+    // Keys and output come often and change nothing on the disk.
+    let is_quick = msg is .TermInput { .. } | .Output
+    if msg is .Tick {
+        m.files.age += 1
+    }
+    let shown = m.term
+    let asked = m.asks()
+    let sheet = m.sheet
+    try { act(mut m, mut live, move msg)? } catch {
+        bloovm.host.Problem { text } => m.problem = text
+    }
+    pump(mut m, mut live)
+    look_at_files(mut m, mut live)
+    look_at_page(mut m)
+    for i in 0..m.terms.len() {
+        if m.term != .Some(m.terms[i].id) {
+            m.terms[i].lose_keys(mut live)
+        }
+    }
+    if m.term is .Some(_) && m.previewed() is .None && m.sheet is .None && m.file_menu is .None && (m.wants_focus || m.term != shown || m.asks() != asked) {
+        m.wants_focus = false
+        cmds.focus(pane_key(m.shown_path(), m.asks()))
+    }
+    if m.sheet != sheet && (m.sheet is .FileName | .Create) {
+        cmds.focus(field_key(if m.sheet is .Create { "create" } else { "file-name" }))
+    }
+    if !is_quick {
+        refresh(mut m)
+    }
+}
+
+fn has(m: Model, name: str) -> bool { m.rows.any(|r| r.config.name == name) }
+
+/// Gives a terminal the main part of the window, with its tab, and the keyboard.
+fn use_term(mut m: Model, i: u64) {
+    for j in 0..m.terms.len() {
+        if m.terms[j].tab == m.terms[i].tab {
+            m.terms[j].is_last = i == j
+        }
+    }
+    m.term = .Some(m.terms[i].id)
+}
+
+/// Removes a terminal. Its neighbor gets the room, and the keyboard if this one had it.
+fn drop_term(mut m: Model, i: u64) needs { std.sys.Clock } {
+    let t = m.terms.remove(i) catch { std.NotFound { .. } => return }
+    let near = bloovm.terms.sibling(t.path)
+    let next: Option<u64> = .None
+    for j in 0..m.terms.len() {
+        if m.terms[j].tab == t.tab {
+            if next is .None && m.terms[j].path.starts_with(near) {
+                next = .Some(j)
+            }
+            m.terms[j].path = bloovm.terms.without(m.terms[j].path, t.path)
+        }
+    }
+    if next is .Some(j) {
+        if t.is_last {
+            m.terms[j].is_last = true
+        }
+        if m.term == .Some(t.id) {
+            m.term = .Some(m.terms[j].id)
+        }
+        // The panes that stay have other places now, and with them other ids.
+        m.wants_focus = true
+        m.lay_out()
+    } else if m.term == .Some(t.id) {
+        m.term = .None
+    }
+}
+
+/// Tells every terminal the room it has.
+fn Model.lay_out(mut m: Model) needs { std.sys.Clock } {
+    let (width, height) = m.pane()
+    for i in 0..m.terms.len() {
+        let (w, h) = bloovm.terms.size_at(m.terms[i].path, width, height)
+        m.terms[i].fit(w, h)
+    }
+}
+
+fn Model.asks(m: Model) -> bool { m.term is .Some(id) && m.term_at(id) is .Some(i) && m.terms[i].asks() }
+
+fn Model.shown_path(m: Model) -> str {
+    if m.term is .Some(id) && m.term_at(id) is .Some(i) { m.terms[i].path.clone() } else { "" }
+}
+
+/// Shows what the shells printed, and lets go of those that ended.
+fn pump(mut m: Model, mut live: bloovm.terms.Live) needs { bloovm.terms.Desk } {
+    let i: u64 = 0
+    while i < m.terms.len() {
+        let is_open = m.terms[i].pump(mut live)
+        // One that failed stays to be read, until its sandbox is removed.
+        if is_open && (m.terms[i].is_live() || has(m, m.terms[i].vm)) {
+            i += 1
+        } else {
+            drop_term(mut m, i)
+        }
+    }
+    if m.term is .Some(id) && m.term_at(id) is .None {
+        m.term = .None
+    }
+}
+
+/// One turn of the window, shown or not. False when it was closed.
+fn turn(mut r: ui.app.Runner<WinId, Msg>, mut m: Model, mut live: bloovm.terms.Live) -> bool needs { bloovm.terms.Desk, ui.WindowHost } {
+    if r.window(.Main) is .Some(w) && w.w > 0.0 && (w.w != m.width || w.h != m.height) {
+        m.width = w.w
+        m.height = w.h
+        m.lay_out()
+    }
+    // The question before a paste takes an answer only after this, so that nobody confirms what was
+    // not on the screen yet.
+    for i in 0..m.terms.len() {
+        m.terms[i].pane.mark_presented()
+    }
+    m.is_sending = live.is_sending()
+    r.next(
+        mut m,
+        { s, mut shell =>
+            shell.window_with(.Main, "bloovm", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: s.start_width, h: 720.0 }, min: .Some(ui.Size { w: 760.0, h: 480.0 }), close: .Ask, visible: s.is_shown }
+            })
+            shell.on_close(.Hide)
+            if s.tray >= 0 {
+                shell.fd(s.tray, .Output)
+            }
+            shell.every("refresh", std.time.seconds(1), .Tick)
+            if s.term is .Some(_) {
+                shell.every("blink", std.time.millis(if s.is_sending { 5 } else if s.files.asked != s.files.got || s.awaits_file is .Some(_) { 30 } else { 100 }), .Output)
+            }
+            for t in s.terms {
+                if t.fd is .Some(fd) {
+                    shell.fd(fd, .Output)
+                }
+            }
+        },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds => update(mut s, mut live, move msg, mut cmds) },
+    )
+}
+
+pub fn open() -> u8 needs { bloovm.terms.Desk, bloovm.tray.Tray, bloovm.preview.Web, ui.WindowHost } {
+    let m = Model { shows_files: true, start_width: 1240.0, width: 1240.0 }
+    let live = bloovm.terms.Live {}
+    refresh(mut m)
+    let r = ui.app.Runner.open<WinId, Msg>()
+    defer r.close()
+    let told = ""
+    let was_shown = true
+    let page = ""
+    bloovm.bundle.tell_shown(true)
+    while !m.is_quitting && turn(mut r, mut m, mut live) {
+        if m.tray < 0 {
+            m.tray = bloovm.tray.Tray.open()
+        }
+        show_page(m, mut page)
+        let menu = menu_text(m.rows)
+        if menu != told {
+            bloovm.tray.Tray.set(std.bytes.of_str(menu).view_of(), m.rows.filter(|r| r.state.phase is .Ready).len())
+            told = menu
+        }
+        let picked = bloovm.tray.picked()
+        let asked = bloovm.bundle.asked()
+        if !asked.is_empty() {
+            picked.push(asked)
+        }
+        for line in picked {
+            pick(mut m, mut live, line)
+        }
+        if m.is_shown != was_shown {
+            was_shown = m.is_shown
+            bloovm.tray.Tray.dock(m.is_shown)
+            bloovm.bundle.tell_shown(m.is_shown)
+        }
+        if !picked.is_empty() {
+            r.wake_now()
+        }
+    }
+    live.close()
+    if r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+/// The sandboxes for `tray.m`: name, phase, and 1 if it can be stopped.
+pub fn menu_text(rows: Vec<Row>) -> str {
+    let text = ""
+    for r in rows {
+        text.push("${r.config.name}\t${r.state.phase.label()}\t${if r.state.phase.is_live() { "1" } else { "0" }}\n")
+    }
+    text
+}
+
+/// Does what was picked in the menu bar: a verb, and maybe a tab and a sandbox.
+pub fn pick(mut m: Model, mut live: bloovm.terms.Live, line: str) needs { bloovm.terms.Desk } {
+    let parts = [p.clone() for p in line.split("\t")]
+    let verb = parts[0]
+    if verb == "unlink" || verb == "link" && parts.len() == 2 {
+        try {
+            if verb == "link" { follow(mut m, mut live, parts[1])? } else { act(mut m, mut live, .ClosePreview)? }
+        } catch { bloovm.host.Problem { text } => m.problem = text }
+        return
+    }
+    if parts.len() > 1 {
+        if !has(m, parts[1]) {
+            return
+        }
+        m.selected = parts[1].clone()
+        m.term = .None
+    }
+    if verb == "quit" {
+        m.is_quitting = true
+        return
+    }
+    if verb != "start" && verb != "stop" {
+        m.is_shown = verb != "hide"
+    }
+    let msg: Option<Msg> = match verb {
+        "start" => .Some(.Start)
+        "stop" => .Some(.Stop)
+        "terminal" => .Some(.OpenTerm(m.selected.clone()))
+        "new" => .Some(.OpenCreate)
+        _ => .None
+    }
+    let .Some(it) = msg else { return }
+    try { act(mut m, mut live, move it)? } catch {
+        bloovm.host.Problem { text } => {
+            m.problem = text
+            m.is_shown = true
+        }
+    }
+    m.wants_focus = verb == "terminal"
+    refresh(mut m)
+}
+
+/// Draws the window without showing it, carries out `steps` in it, and saves its pixels.
+/// This is `bloovm _shot FILE [NAME [STEP...]]`, for tests. A step is `click:X,Y` or `right:X,Y` in points,
+/// `type:TEXT`, `key:CODE,MODIFIERS` (13 is Return), `size:W,H`, `pick:VERB,SANDBOX` (the
+/// menu bar), `paste:FILE` or `wait:MILLISECONDS`; its events take the way of real ones.
+pub fn shot(path: str, name: str, steps: [str]) -> bool needs { bloovm.terms.Desk, ui.WindowHost } {
+    let m = Model { selected: name.clone() }
+    let live = bloovm.terms.Live {}
+    refresh(mut m)
+    let r = ui.app.Runner.open_headless<WinId, Msg>()
+    defer r.close()
+    // Some rounds, so that everything that fades in is there.
+    rounds(mut r, mut m, mut live, 600)
+    for s in steps {
+        let parts = [p.clone() for p in s.split(":")]
+        let verb = parts[0]
+        let rest = if parts.len() > 1 { s[verb.len() + 1..].clone() } else { "" }
+        match verb {
+            "click" | "right" => {
+                let at = [p.clone() for p in rest.split(",")]
+                // The host counts in 16ths of a point.
+                let a = 16 * (std.num.parse_i64(at[0]) ?? 0)
+                let b = if at.len() > 1 { 16 * (std.num.parse_i64(at[1]) ?? 0) } else { 0 }
+                for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+                    let _ = r.with_window(.Main) { mut w => let _ = w.post_event(kind, if verb == "right" && kind != ui.engine.EV_MOVE { 65536 } else { 0 }, a.to_i32(), b.to_i32()) }
+                    rounds(mut r, mut m, mut live, 60)
+                }
+            }
+            "type" => {
+                for i in 0..rest.len() {
+                    let _ = r.with_window(.Main) { mut w => let _ = w.post_event(ui.engine.EV_TEXT, 0, 0, rest.byte(i).to_i32()) }
+                    rounds(mut r, mut m, mut live, 30)
+                }
+            }
+            "paste" => {
+                // The text of a file, as if it were on the clipboard.
+                if m.term is .Some(id) && m.term_at(id) is .Some(i) {
+                    m.terms[i].put(mut live, std.sys.Fs.read_text(rest) ?? "")
+                }
+                m.wants_focus = true
+                r.wake_now()
+            }
+            "pick" => {
+                pick(mut m, mut live, rest.replace(",", "\t"))
+                r.wake_now()
+            }
+            "size" => {
+                let to = [p.clone() for p in rest.split(",")]
+                let w16 = 16 * (std.num.parse_i64(to[0]) ?? 980)
+                let h16 = if to.len() > 1 { 16 * (std.num.parse_i64(to[1]) ?? 720) } else { 11520 }
+                let _ = r.with_window(.Main) { mut w => let _ = w.post_event(ui.engine.EV_RESIZE, 0, w16.to_i32(), h16.to_i32()) }
+            }
+            "key" => {
+                let of = [p.clone() for p in rest.split(",")]
+                let code = std.num.parse_i64(of[0]) ?? 0
+                let mods = if of.len() > 1 { std.num.parse_u64(of[1]) ?? 0 } else { 0 }
+                let _ = r.with_window(.Main) { mut w => let _ = w.post_event(ui.engine.EV_KEY, mods.to_u32(), code.to_i32(), 0) }
+            }
+            _ => {}
+        }
+        rounds(mut r, mut m, mut live, std.num.max(if verb == "wait" { std.num.parse_u64(rest) ?? 0 } else { 0 }, 400))
+    }
+    let is_saved = false
+    let _ = r.with_window(.Main) { mut w => is_saved = w.screenshot(path) }
+    live.close()
+    is_saved
+}
+
+fn rounds(mut r: ui.app.Runner<WinId, Msg>, mut m: Model, mut live: bloovm.terms.Live, ms: u64) needs { bloovm.terms.Desk, ui.WindowHost } {
+    let end = std.sys.Clock.now() + ms * 1000000
+    while std.sys.Clock.now() < end {
+        r.wake_now()
+        let _ = turn(mut r, mut m, mut live)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}

@@ -1,0 +1,176 @@
+namespace bloovm.model
+
+test "names that are safe as a folder, a host name and a socket path" {
+    assert name_problem("shop") is .None
+    assert name_problem("a-1") is .None
+    for bad in ["", "-a", "a-", "Shop", "a b", "../x", "a/b", "a.b", "abcdefghijklmnopqrstuvwxy"] {
+        assert name_problem(bad) is .Some(_)
+    }
+}
+
+test "settings survive a round trip, and old files get defaults" {
+    let c = Config { name: "shop", cpus: 2, memory_mib: 2048, disk_gib: 20 }
+    assert std.json.decode<Config>(std.json.encode(c))? == c
+    assert config_problem(c) is .None
+    assert config_problem(Config { name: "x", cpus: 0 }) is .Some(_)
+    assert config_problem(Config { name: "x", memory_mib: 100 }) is .Some(_)
+}
+
+test "the lifecycle, over all phases and events" {
+    let phases = [Phase.Stopped, Phase.Booting, Phase.Ready, Phase.Stopping, Phase.Failed]
+    let events = [Event.Start, Event.Answered, Event.Stop, Event.Ended, Event.Died]
+    for p in phases {
+        for e in events {
+            let after = next(p, e)
+            // A sandbox with a process can't be started a second time.
+            if p.is_live() && e is .Start { assert after is .None }
+            // Once the process is gone, the phase says so.
+            if p.is_live() && e is .Ended | .Died {
+                assert after is .Some(_)
+                assert !(after ?? .Ready).is_live()
+            }
+            // A stop is never forgotten: only the end of the process follows it.
+            if p is .Stopping && !(e is .Ended | .Died) { assert after is .None }
+            // Without a process nothing but a start has an effect.
+            if !p.is_live() && !(e is .Start) { assert after is .None }
+        }
+    }
+}
+
+test "facts of the guest" {
+    let f = parse_facts("mem\t745\t3915\nload\t0.16\nuptime\t52\ndisk\t1172\t40206\ndocker\tready\ncontainer\tab\tweb\tnginx:alpine\trunning\tUp 2 minutes\nk3s\tstarting\npod\tkube-system\tcoredns\t1/1\tRunning\nport\t8080\nport\t8080\nport\t99999\nforward\t8080\topen\nfuture\tx\n")
+    assert f.mem_used == 745 && f.mem_total == 3915 && f.disk_total == 40206
+    assert f.docker is .Ready && f.k3s is .Starting
+    assert f.containers.len() == 1 && f.containers[0].status == "Up 2 minutes"
+    assert f.pods[0].name == "coredns"
+    assert f.ports == [8080]
+    assert f.forwards == [Forward { port: 8080, open: true }]
+    assert parse_facts("") == Facts {}
+}
+
+test "words reach the guest's shell unchanged" {
+    assert command_line(["echo", "a b", "it's", "$$HOME;x"]) == "'echo' 'a b' 'it'\\''s' '$$HOME;x'"
+}
+
+test "the exit status is found at the end, also if the output has the mark" {
+    let all: Vec<u8> = b"out\x1eput\x1e7\n"
+    let at = showable(all.view_of())
+    assert at == 7
+    assert exit_status(all.view_of()[at..all.len()]) is .Some(7)
+    let plain: Vec<u8> = b"no end"
+    assert showable(plain.view_of()) == 6
+    let broken: Vec<u8> = b"\x1e"
+    assert exit_status(broken.view_of()) is .None
+    let big: Vec<u8> = b"\x1e300\n"
+    assert exit_status(big.view_of()) is .None
+}
+
+test "kubeconfig for the Mac" {
+    let k = kubeconfig("server: https://127.0.0.1:6443\n  name: default\ncurrent-context: default\n", "shop", 16443)
+    assert k == "server: https://127.0.0.1:16443\n  name: bloovm-shop\ncurrent-context: bloovm-shop\n"
+}
+
+test "sizes and times" {
+    assert mib_text(512) == "512 MB"
+    assert mib_text(4096) == "4.0 GB"
+    assert uptime_text(52) == "52 s"
+    assert uptime_text(3700) == "1 h 1 min"
+}
+
+test "amounts of Kubernetes" {
+    assert cpu_milli("250m") == 250
+    assert cpu_milli("2") == 2000
+    assert cpu_milli("1.5") == 1500
+    assert cpu_milli("x") == 0
+    assert memory_mib("70Mi") == 70
+    assert memory_mib("2Gi") == 2048
+    assert memory_mib("512Ki") == 1
+    assert memory_mib("500M") == 477
+    assert memory_mib("73400320") == 70
+    assert memory_mib("") == 0
+    assert cpu_text(0) == "0"
+    assert cpu_text(100) == "0.1"
+    assert cpu_text(1250) == "1.25"
+    assert cpu_text(3000) == "3"
+    assert cpu_text(5) == "0.005"
+}
+
+test "the summary of k3s" {
+    let f = parse_facts("k3s\tready\npod\ta\tx\t1/2\tRunning\npod\ta\ty\t0/1\tCrashLoopBackOff\npod\ta\tz\t3/3\tRunning\npod\ta\tjob\t0/1\tCompleted\nclaim\t2Gi\nrequest\t1100m\t170Mi\t1Gi\n")
+    assert f.disk_requested == 3072
+    assert f.pods[0].is_well() && !f.pods[1].is_well() && f.pods[3].is_well()
+    assert f.cpu_requested == 1100 && f.mem_requested == 170
+}
+
+test "the size of a terminal in the guest" {
+    let c = claim_tty(30, 12345, 100)
+    assert c.contains("= \"30 12345\" ]") && c.contains("rows 30 cols 100") && c.contains("$$(seq 40)")
+    assert resize_tty("/dev/pts/3", 5, 6) == "stty -F '/dev/pts/3' rows 5 cols 6"
+}
+
+test "the echo of the first line is left out" {
+    assert echo_length(std.bytes.of_str("24 9 x\r\nold:~# ").view_of(), "24 9 x") == 8
+    assert echo_length(std.bytes.of_str("old:~# ").view_of(), "24 9 x") == 0
+    assert echo_length(std.bytes.of_str("").view_of(), "24 9 x") == 0
+}
+
+test "services of Kubernetes and their ports" {
+    let f = parse_facts("service\tshop\tweb\tClusterIP\t80\thttp\t8080\nservice\tdefault\tdb\tClusterIP\t5432\t-\t0\nservice\tkube-system\tkube-dns\tClusterIP\t53\tdns-tcp\t0\nport\t8080\tshop/web\n")
+    assert f.services.len() == 3
+    assert f.services[0].local == 8080
+    assert f.services[1].port_name == ""
+    assert f.services[0].space() == "shop"
+    assert f.services[0].short() == "web"
+    assert f.services[0].is_reachable()
+    assert !f.services[1].is_reachable()
+    assert f.services[1].is_own()
+    assert !f.services[2].is_own()
+    assert f.owner(8080) == "shop/web"
+    assert f.owner(1) == ""
+    assert find_service(f.services, "db") is .Some(_)
+    assert find_service(f.services, "shop/web:http") is .Some(_)
+    assert find_service(f.services, "shop/web:81") is .None
+    assert find_service(f.services, "web") is .None
+    assert local_port(80, |p| true) == 8080
+    assert local_port(5432, |p| p != 5432) == 5433
+    assert local_port(5432, |p| false) == 0
+}
+
+fn c(state: str, status: str) -> bool { Container { id: "1", name: "a", image: "b", state: state.clone(), status: status.clone() }.is_well() }
+
+test "short texts of the window" {
+    assert part_text(4300, 15900) == "4.1 of 15.5 GB"
+    assert part_text(70, 2900) == "70 MB of 2.8 GB"
+    assert short_image("ghcr.io/example/web:2.4") == "web:2.4"
+    assert short_image("postgres:19") == "postgres:19"
+    assert short_image("a/b:1@sha256:00") == "b:1"
+    assert c("running", "Up 2 minutes (healthy)")
+    assert !c("running", "Up 2 minutes (unhealthy)")
+    assert c("exited", "Exited (0) 3 minutes ago")
+    assert !c("exited", "Exited (1) 3 minutes ago")
+    assert !c("restarting", "Restarting (1) 3 seconds ago")
+}
+
+test "why a port is not on the Mac" {
+    assert parse_facts("forward\t8080\ttaken\tnode\n").forwards[0].reason() == "node has port 8080"
+    assert parse_facts("forward\t8080\ttaken\n").forwards[0].reason() == "port 8080 is taken"
+    assert parse_facts("forward\t80\ttaken\n").forwards[0].reason() == "macOS reserves port 80"
+    assert holder("p51576\ncnode\nf123\n") == "node"
+    assert holder("") == ""
+}
+
+test "pods and services by namespace" {
+    let f = parse_facts("pod\tshop\tweb-1\t1/1\tRunning\npod\tshop\tmail-1\t0/1\tPending\npod\tkube-system\tcoredns\t1/1\tRunning\nservice\tshop\tweb\tClusterIP\t80\thttp\t0\nservice\tshop\tweb\tClusterIP\t90\tadmin\t0\nservice\tkube-system\tkube-dns\tClusterIP\t53\tdns\t0\nservice\tdb\tpg\tClusterIP\t5432\t-\t0\n")
+    let all = spaces(f, "")
+    assert [s.name.clone() for s in all] == ["shop", "kube-system", "db"]
+    assert all[0].summary() == "2 pods, 1 service"
+    assert all[0].services[0].ports.len() == 2
+    assert all[0].ill() == 1
+    assert all[0].services[0].about() == "service, 2 ports"
+    assert all[2].services[0].about() == "service :5432"
+    assert all[1].summary() == "1 pod"
+    assert all[2].summary() == "1 service"
+    assert spaces(f, " WEB").len() == 1
+    assert spaces(f, "shop/")[0].pods.len() == 2
+    assert spaces(f, "nothing").is_empty()
+}

@@ -1,0 +1,34 @@
+namespace bloovm.identity
+
+test "ssh settings for the sandbox" {
+    let t = ssh_text("Host *\n  UseKeychain yes\n  IdentityAgent \"~/Library/x/agent.sock\"\n  IdentityFile ~/.ssh/id_a\nHost git\n\tIdentityFile=/Users/me/.ssh/id_b\n  User git\nInclude ~/.orbstack/ssh/config\n", "/Users/me")
+    assert t.starts_with("IdentityAgent /run/bloovm-agent.sock\n")
+    assert !t.contains("Library")
+    assert !t.contains("UseKeychain")
+    assert !t.contains("Include")
+    assert t.contains("  IdentityFile /run/bloovm/you/ssh/id_a\n")
+    assert t.contains("IdentityFile=/run/bloovm/you/ssh/id_b\n")
+    assert t.contains("  User git\n")
+}
+
+test "the agent that ssh uses" {
+    assert agent_of("user me\nidentityagent ~/Library/Group Containers/x/agent.sock\nport 22\n", "/Users/me") == "/Users/me/Library/Group Containers/x/agent.sock"
+    assert agent_of("identityagent SSH_AUTH_SOCK\n", "/h") == ""
+    assert agent_of("user me\n", "/h") == ""
+}
+
+test "git settings for the sandbox" {
+    let all = "user.name\nA \"B\"\0user.signingkey\n/Users/me/.ssh/k.pub\0commit.gpgsign\ntrue\0credential.helper\nosxkeychain\0alias.st\nstatus -sb\0http.extraheader\nAuthorization: x\0url.git@github.com:.insteadof\nhttps://github.com/\0url.https://tok@github.com/.insteadof\nhttps://github.com/\0"
+    let plain = git_text(all, "/Users/me")
+    assert plain.contains("[user]\n\tname = \"A \\\"B\\\"\"\n")
+    assert plain.contains("[alias]\n\tst = \"status -sb\"\n")
+    assert plain.contains("[url \"git@github.com:\"]\n\tinsteadof = \"https://github.com/\"\n")
+    assert !plain.contains("tok")
+    assert !plain.contains("Authorization")
+    assert !plain.contains("keychain")
+    // Signatures of gpg need a key that the sandbox does not have.
+    assert !plain.contains("sign")
+    let ssh = git_text("${all}gpg.format\nssh\0", "/Users/me")
+    assert ssh.contains("signingkey = \"/run/bloovm/you/ssh/k.pub\"")
+    assert ssh.contains("gpgsign = \"true\"")
+}

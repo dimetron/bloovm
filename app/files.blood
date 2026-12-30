@@ -1,0 +1,267 @@
+/// The tree of files beside the terminals. The window asks by starting `bloovm _files`, which has the
+/// guest list the folders that are open and writes the answer to a file, so nobody waits.
+namespace bloovm.files
+
+pub struct Entry {
+    pub name: str
+    pub is_dir: bool
+}
+
+/// One folder, by its path from the top. The top itself is "".
+pub struct Folder {
+    pub path: str
+    pub entries: Vec<Entry>
+}
+
+pub struct Tree {
+    pub vm: str = ""
+    /// Full path of the folder at the top: the git repository that the terminal is in, or its folder.
+    pub root: str = ""
+    pub folders: Vec<Folder> = []
+    /// Paths that git calls changed, with the letter for it.
+    pub marks: Vec<(str, str)> = []
+    pub open: Vec<str> = []
+    /// Number of the last question, and of the last answer.
+    pub asked: u64 = 0
+    pub got: u64 = 0
+    /// Seconds since the question.
+    pub age: u64 = 0
+}
+
+/// One row of the tree, as it is drawn.
+pub struct Row {
+    pub path: str
+    pub name: str
+    pub depth: u64
+    pub is_dir: bool
+    pub is_open: bool
+    /// M, A, D, U or C as git has it. For a folder, M if something in it changed.
+    pub mark: str
+}
+
+/// More than this in one folder is cut off, as nobody reads it.
+pub const MOST: u64 = 500
+
+/// Asks for the top folder and the open ones. Each kind of line has its own first letter.
+pub fn question(cwd: str, open: Vec<str>) -> str {
+    let dirs = ""
+    for d in open {
+        dirs.push(" ")
+        dirs.push(bloovm.model.quote(d))
+    }
+    "cd ${bloovm.model.quote(cwd)} 2>/dev/null || cd /root
+g() { timeout 5 git --no-optional-locks -c safe.directory='*' \"$$@\" 2>/dev/null; }
+top=$$(g rev-parse --show-toplevel) && [ -n \"$$top\" ] && cd \"$$top\"
+printf 'r\\t%s\\n' \"$$PWD\"
+for d in ''$dirs; do [ -d \"./$$d\" ] || continue; printf 'd\\t%s\\n' \"$$d\"; ls -1ApL \"./$$d\" 2>/dev/null | head -n $MOST | sed 's/^/e\\t/'; done
+[ -z \"$$top\" ] || g status --porcelain --no-renames --untracked-files=all -z | tr '\\0' '\\n' | head -n 5000 | sed 's/^/s\\t/'"
+}
+
+/// Takes an answer. Another top folder closes all that was open.
+pub fn Tree.take(mut t: Tree, answer: str) {
+    let root = ""
+    let folders: Vec<Folder> = []
+    let marks: Vec<(str, str)> = []
+    for line in answer.split("\n") {
+        if line.len() < 2 || line.byte(1) != '\t' {
+            continue
+        }
+        let rest = line[2..].clone()
+        match line[..1] {
+            "r" => root = rest
+            "d" => folders.push(Folder { path: rest, entries: [] })
+            "e" => {
+                let is_dir = rest.ends_with("/")
+                let name = if is_dir { rest[..rest.len() - 1].clone() } else { rest }
+                if folders.len() > 0 && !name.is_empty() && name != ".git" {
+                    folders[folders.len() - 1].entries.push(Entry { name, is_dir })
+                }
+            }
+            "s" => {
+                if rest.len() > 3 {
+                    marks.push((rest[3..].clone(), letter(rest[..2])))
+                }
+            }
+            _ => {}
+        }
+    }
+    if root.is_empty() {
+        return
+    }
+    for i in 0..folders.len() {
+        folders[i].entries.sort_by({ a, b =>
+            if a.is_dir != b.is_dir {
+                if a.is_dir { std.Ordering.Less } else { .Greater }
+            } else {
+                std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+            }
+        })
+    }
+    if root != t.root {
+        t.open.clear()
+    }
+    t.root = root
+    t.folders = move folders
+    t.marks = move marks
+}
+
+/// Sums up the two letters of git, for the index and for the files.
+pub fn letter(xy: str) -> str {
+    if xy == "??" {
+        "U"
+    } else if xy.contains("U") || xy == "AA" || xy == "DD" {
+        "C"
+    } else if xy.starts_with("A") {
+        "A"
+    } else if xy.contains("D") {
+        "D"
+    } else {
+        "M"
+    }
+}
+
+pub fn Tree.is_open(t: Tree, path: str) -> bool { t.open.any(|p| p == path) }
+
+/// Opens a folder, or closes it with those inside.
+pub fn Tree.toggle(mut t: Tree, path: str) {
+    if !t.is_open(path) {
+        t.open.push(path.clone())
+        return
+    }
+    let kept: Vec<str> = []
+    for p in t.open {
+        if p != path && !p.starts_with("$path/") {
+            kept.push(p.clone())
+        }
+    }
+    t.open = move kept
+}
+
+pub fn Tree.rows(t: Tree) -> Vec<Row> {
+    let out: Vec<Row> = []
+    t.add_rows("", 0, mut out)
+    out
+}
+
+fn Tree.add_rows(t: Tree, dir: str, depth: u64, mut out: Vec<Row>) {
+    for f in t.folders {
+        if f.path != dir {
+            continue
+        }
+        for e in f.entries {
+            let path = join(dir, e.name)
+            let is_open = e.is_dir && t.is_open(path)
+            out.push(Row { path: path.clone(), name: e.name.clone(), depth, is_dir: e.is_dir, is_open, mark: t.mark_of(path, e.is_dir) })
+            if is_open && depth < 40 {
+                t.add_rows(path, depth + 1, mut out)
+            }
+        }
+        return
+    }
+}
+
+fn Tree.mark_of(t: Tree, path: str, is_dir: bool) -> str {
+    for m in t.marks {
+        if is_dir {
+            if m.0.starts_with("$path/") {
+                return "M"
+            }
+        } else if m.0 == path {
+            return m.1.clone()
+        }
+    }
+    ""
+}
+
+pub fn join(dir: str, name: str) -> str { if dir.is_empty() { name.clone() } else { "$dir/$name" } }
+
+/// The folder that a path is in, "" for the top.
+pub fn parent(path: str) -> str {
+    let parts = [p.clone() for p in path.split("/")]
+    if parts.len() < 2 {
+        return ""
+    }
+    path[..path.len() - parts[parts.len() - 1].len() - 1].clone()
+}
+
+pub fn base(path: str) -> str {
+    let parts = [p.clone() for p in path.split("/")]
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn Tree.full(t: Tree, path: str) -> str {
+    if path.is_empty() { t.root.clone() } else if t.root == "/" { "/$path" } else { "${t.root}/$path" }
+}
+
+/// A path as a shell takes it, with quotes only where it needs them.
+pub fn quoted(path: str) -> str {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let is_plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !is_plain && !"_@%+=:,./-".contains(path[i..std.num.min(i + 1, path.len())]) {
+            return bloovm.model.quote(path)
+        }
+    }
+    path.clone()
+}
+
+/// The folder of a terminal, from what its shell tells with OSC 7, such as `file://host/a%20b`.
+pub fn cwd_of(told: str) -> str {
+    let path = told.clone()
+    if told.starts_with("file://") {
+        let rest = told[7..]
+        let at = rest.find("/") catch { _ => return "/root" }
+        path = rest[at..].clone()
+    }
+    if !path.starts_with("/") {
+        return "/root"
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        let c = path.byte(i)
+        if c == '%' && i + 2 < path.len() && hex(path.byte(i + 1)) is .Some(a) && hex(path.byte(i + 2)) is .Some(b) {
+            out.push(a * 16 + b)
+            i += 3
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Why a name can't be one of a file.
+pub fn name_problem(name: str) -> Option<str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\n") {
+        return .Some("A name can't be empty or have a / in it.")
+    }
+    .None
+}
+
+/// The command for `new`, `folder`, `rename` or `delete`. Nothing that exists is overwritten.
+pub fn change(verb: str, path: str, to: str) -> Option<str> {
+    let p = bloovm.model.quote(path)
+    let q = bloovm.model.quote(to)
+    match verb {
+        "new" => .Some("${free(p)}: > $p")
+        "folder" => .Some("${free(p)}mkdir $p")
+        "rename" => .Some("${free(q)}mv $p $q")
+        "delete" => .Some("rm -rf $p")
+        _ => .None
+    }
+}
+
+fn free(x: str) -> str { "if [ -e $x ] || [ -L $x ]; then echo 'There is already something with this name.'; exit 1; fi; " }

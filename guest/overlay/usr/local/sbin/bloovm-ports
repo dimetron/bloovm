@@ -1,0 +1,62 @@
+#!/bin/sh
+# The TCP ports for the Mac to open: those that Docker publishes, on any address, and those that programs
+# listen on. A port that is only on 127.0.0.1 here can't be reached from the Mac, so what comes from the
+# gateway (the Mac, and nobody else) for such a port is led there.
+services=/run/bloovm-services
+wanted=/etc/bloovm/forwards
+exec 9>/run/bloovm-ports.lock
+flock 9 # `bloovm forward` can run it at the same time
+mkdir -p /etc/bloovm
+touch "$wanted"
+[ -e $services ] || : >$services
+
+# Services of Kubernetes that the person wants on the Mac: a relay for each, as kube-proxy does not answer
+# for them outside of the cluster. It starts again if the service gets another address.
+for f in /run/bloovm-forward-*; do
+    [ -e "$f" ] || continue
+    grep -q "$(printf '\t')${f##*-}\$" "$wanted" && continue
+    read -r pid _ <"$f"; pkill -P "$pid"; kill "$pid"; rm -f "$f"
+done 2>/dev/null
+while IFS="$(printf '\t')" read -r ns name port local; do
+    ip=$(awk -F'\t' -v a="$ns" -v b="$name" -v c="$port" '$1 == a && $2 == b && $5 == c {print $4; exit}' $services)
+    f=/run/bloovm-forward-$local
+    pid= to=
+    [ ! -e "$f" ] || read -r pid to <"$f"
+    if [ -z "$ip" ] || [ "$to" != "$ip:$port" ] || ! kill -0 "$pid" 2>/dev/null; then
+        [ -z "$pid" ] || { pkill -P "$pid"; kill "$pid"; rm -f "$f"; } 2>/dev/null
+        [ -n "$ip" ] || continue
+        setsid socat "TCP-LISTEN:$local,bind=192.168.127.2,fork,reuseaddr" "TCP:$ip:$port" 9>&- </dev/null >/dev/null 2>&1 &
+        echo "$! $ip:$port" >"$f"
+    fi
+    printf 'port\t%s\t%s/%s\n' "$local" "$ns" "$name"
+done <"$wanted"
+# Every service, and the port of the Mac that leads to it. k3s answers for LoadBalancer on the node itself.
+awk -F'\t' -v OFS='\t' 'FILENAME == ARGV[1] {to[$1 "/" $2 ":" $3] = $4; next}
+    {n = to[$1 "/" $2 ":" $5] + 0; print "service", $1, $2, $3, $5, $6, n}
+    $3 == "LoadBalancer" {print "port", $5, $1 "/" $2}' "$wanted" $services
+
+all=$({
+    ids=$(docker ps -q 2>/dev/null)
+    [ -z "$ids" ] || docker inspect $ids --format '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{.HostIp}} {{.HostPort}} {{$p}} {{$.Name}}{{"\n"}}{{end}}{{end}}' |
+        awk '$3 ~ /\/tcp$/ {sub(/^\//, "", $4); print $2, ($1 ~ /^127\./ ? "local" : "any"), $4}'
+    # Not what belongs to Docker, Kubernetes and bloovm itself.
+    ss -ltnpH | grep -vE '"(docker-proxy|dockerd|containerd|k3s|k3s-server|kubelet|socat)"' | awk '
+        { n = split($4, a, ":"); port = a[n]; ip = substr($4, 1, length($4) - length(port) - 1); sub(/%.*/, "", ip); who = $0; if (!sub(/.*users:\(\("/, "", who)) who = ""; sub(/".*/, "", who) }
+        port < 1024 { next }
+        ip == "0.0.0.0" || ip == "*" || ip == "[::]" || ip == "192.168.127.2" { print port, "any", who }
+        ip ~ /^127\./ { print port, "local", who }'
+} | sort -u)
+echo "$all" | awk '$1 && !seen[$1]++ {print "port\t" $1 "\t" $3}'
+local=$(echo "$all" | awk '$2 == "local" {l[$1] = 1} $2 == "any" {a[$1] = 1} END {for (p in l) if (!(p in a)) print p}' | sort -n)
+seen=/run/bloovm-ports
+[ -e $seen ] && [ "$local" = "$(cat $seen)" ] && exit 0
+ipset create -exist bloovm bitmap:port range 1-65535
+ipset create -exist bloovm-new bitmap:port range 1-65535
+ipset flush bloovm-new
+for p in $local; do ipset add bloovm-new "$p"; done
+ipset swap bloovm-new bloovm
+rule='PREROUTING -s 192.168.127.1 -d 192.168.127.2 -p tcp -m set --match-set bloovm dst -j DNAT --to-destination 127.0.0.1'
+# shellcheck disable=SC2086
+iptables -t nat -C $rule 2>/dev/null || iptables -t nat -A $rule
+echo 1 > /proc/sys/net/ipv4/conf/eth0/route_localnet
+echo "$local" > $seen

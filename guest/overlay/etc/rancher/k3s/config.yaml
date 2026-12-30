@@ -1,0 +1,9 @@
+# The node keeps its name in copies of a sandbox: volumes belong to a node by its name.
+node-name: bloovm
+node-ip: 192.168.127.2
+container-runtime-endpoint: unix:///run/containerd/containerd.sock
+disable: [traefik, metrics-server]
+write-kubeconfig-mode: "0600"
+tls-san: [127.0.0.1]
+# Kubernetes 1.37 serves clustertrustbundles and podcertificaterequests as v1. Some programs still ask for v1beta1.
+kube-apiserver-arg: ["runtime-config=certificates.k8s.io/v1beta1=true"]

@@ -1,0 +1,119 @@
+/// Makes the Linux image of all sandboxes: a disk, a kernel and an initramfs. The packages are
+/// installed inside a throwaway VM, so the Mac needs neither root nor Docker for it.
+namespace bloovm.image
+
+const ALPINE_URL: str = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz"
+const ALPINE_SHA256: str = "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964"
+
+/// The guest's files: beside the program while developing, in Resources in the app.
+pub fn guest_dir() -> str needs { std.sys.Process, std.sys.Fs } fails { bloovm.host.Problem } {
+    let me = std.sys.Process.self_path() catch { e => fail bloovm.host.from_io("Image", e) }
+    let here = std.path.parent(me) ?? "."
+    for d in ["$here/guest", "$here/../Resources/guest"] {
+        if bloovm.host.exists("$d/build-image.sh") {
+            return d.clone()
+        }
+    }
+    fail bloovm.host.problem("The folder \"guest\" is missing beside the program.")
+}
+
+/// The folder of libkrunfw: in the app, or where Homebrew has it while developing.
+fn kernel_dir(me: str) -> str needs { std.sys.Fs } {
+    let packed = "${std.path.parent(me) ?? "."}/../Frameworks"
+    if bloovm.host.exists("$packed/libkrunfw.5.dylib") { packed } else { "/opt/homebrew/opt/libkrunfw@5/lib" }
+}
+
+fn lock_path() -> str needs { std.sys.Env } { "${bloovm.host.home()}/image.lock" }
+
+/// True while some process makes the image.
+pub fn is_building() -> bool needs { std.sys.Env, std.sys.Fs } { bloovm.host.is_locked(lock_path()) }
+
+pub fn log_path() -> str needs { std.sys.Env } { "${bloovm.host.home()}/image.log" }
+
+/// Builds the image and puts it in place at the end, so a failure leaves the old one.
+pub fn build(say: (str) -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bloovm.host.Problem } {
+    std.sys.Fs.make_dir_all(bloovm.host.home()) catch { e => fail bloovm.host.from_io("Image", e) }
+    let lock = bloovm.host.own(lock_path()) catch { _ => fail bloovm.host.problem("The image is being made already.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    build_locked({ step => say(step) })?
+}
+
+fn build_locked(say: (str) -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloovm.host.Problem } {
+    let guest = guest_dir()?
+    let work = "${bloovm.host.home()}/image.new"
+    let root = "$work/root"
+    try {
+        if bloovm.host.exists(work) {
+            std.sys.Fs.remove_tree(work)?
+        }
+        std.sys.Fs.make_dir_all(root)?
+    } catch {
+        e => fail bloovm.host.from_io("Image", e)
+    }
+    errdefer clean(work)
+
+    say("Downloading Alpine Linux")
+    let archive = "$work/alpine.tar.gz"
+    bloovm.host.tool("/usr/bin/curl", ["-fsSL", "--proto", "=https", "-o", archive.clone(), ALPINE_URL])?
+    let sum = std.sys.command("/usr/bin/shasum")
+    std.sys.arg(mut sum, "-a")
+    std.sys.arg(mut sum, "256")
+    std.sys.arg(mut sum, archive)
+    let got = std.sys.Process.run_status(sum) catch { e => fail bloovm.host.from_io("Image", e) }
+    if !got.stdout.starts_with(ALPINE_SHA256) {
+        fail bloovm.host.problem("The download of Alpine Linux has a wrong checksum.")
+    }
+    bloovm.host.tool("/usr/bin/tar", ["-xzf", archive.clone(), "-C", root.clone()])?
+    bloovm.host.tool("/bin/cp", ["-R", "$guest/overlay", "$root/overlay"])?
+    bloovm.host.tool("/bin/cp", ["$guest/build-image.sh", "$root/build.sh"])?
+    bloovm.host.tool("/bin/cp", ["$guest/apk.list", "$guest/build-pi.sh", "$root/"])?
+    bloovm.host.tool("/bin/chmod", ["755", "$root/build.sh"])?
+    // The names of the Mac work in the builder too, also behind a VPN.
+    bloovm.host.tool("/bin/cp", ["/etc/resolv.conf", "$root/etc/resolv.conf"])?
+
+    say("Installing Docker, k3s and the command line tools in a VM, which takes some minutes")
+    let exit = try {
+        let fd = std.sys.Fs.open("$work/base.img", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 8589934592)?
+        let me = std.sys.Process.self_path()?
+        let cmd = std.sys.command("/usr/bin/env")
+        // libkrun looks for the library with its own kernel when the VM starts.
+        std.sys.arg(mut cmd, "DYLD_LIBRARY_PATH=${kernel_dir(me)}")
+        std.sys.arg(mut cmd, me)
+        std.sys.arg(mut cmd, "_build")
+        std.sys.arg(mut cmd, root)
+        std.sys.arg(mut cmd, "$work/base.img")
+        cmd.stdout = .File { path: "$work/build.log", append: false }
+        cmd.stderr = .MergeStdout
+        std.sys.Process.run_status(cmd)?.status
+    } catch {
+        e => fail bloovm.host.from_io("Image", e)
+    }
+    if !(exit is .Code(0)) || !bloovm.host.exists("$root/out/done") {
+        let log = std.sys.Fs.read_text("$work/build.log") ?? ""
+        fail bloovm.host.Problem { text: "The image could not be made:\n${log.trim()}" }
+    }
+
+    say("Putting it in place")
+    bloovm.host.tool("/bin/mv", ["$root/out/vmlinuz", "$root/out/initramfs", "$root/out/versions", "$root/out/done", "$work/"])?
+    try {
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove(archive)?
+        let place = bloovm.host.image_dir()
+        if bloovm.host.exists(place) {
+            std.sys.Fs.remove_tree(place)?
+        }
+        std.sys.Fs.rename(work, place)?
+    } catch {
+        e => fail bloovm.host.from_io("Image", e)
+    }
+}
+
+fn clean(dir: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn versions() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.read_text("${bloovm.host.image_dir()}/versions") ?? ""
+}

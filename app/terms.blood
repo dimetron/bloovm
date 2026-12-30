@@ -1,0 +1,449 @@
+/// Terminals inside the window. Each runs `bloovm shell NAME` in a pseudo-terminal of its own,
+/// so the window itself never talks to a guest.
+namespace bloovm.terms
+
+/// What it takes to run one.
+pub bundle Desk = { bloovm.host.Mac, pty.PtySys, std.os.Libc }
+
+const KEY_C: u32 = 'c'
+const KEY_D: u32 = 'd'
+const KEY_SHIFT_D: u32 = 'D'
+const KEY_F: u32 = 'f'
+const KEY_V: u32 = 'v'
+
+pub struct Term {
+    pub id: u64
+    /// The sandbox.
+    pub vm: str
+    /// Counts the terminals of one sandbox, from 1.
+    pub number: u64
+    /// Terminals with the same tab share one row in the tree and the main part of the window.
+    pub tab: u64
+    /// Where it is in its tab, from the outside in: each letter halves what is left and takes the
+    /// `l`eft, `r`ight, `t`op or `b`ottom. Empty when it has the tab for itself.
+    pub path: str = ""
+    /// The one in its tab that had the keyboard last.
+    pub is_last: bool = true
+    /// Whether its cursor is drawn as the one with the keyboard.
+    pub has_keys: bool = true
+    /// The title that a program asked for with OSC 0 or 2, and the one that the shell makes by itself.
+    pub asked: str = ""
+    pub usual: str = ""
+    /// For a file that is edited in it: its full path. The shell gets `first` once it is there.
+    pub file: str = ""
+    pub place: str = ""
+    pub first: str = ""
+    pub pane: ui.terminal.PaneState
+    /// Where the main loop waits for output. None once the shell has ended; its last words stay
+    /// readable if it failed.
+    pub fd: Option<i32> = .None
+    pub scrolled: f32 = 0.0
+    /// When the person last pressed a key or clicked in it.
+    pub touched: u64 = 0
+    /// When a program asked for the text of the clipboard (OSC 52). The person answers.
+    pub wants_clipboard: Option<u64> = .None
+}
+
+/// A program can copy for so long after a key or click: then it is the person who copies, in vim or tmux.
+const COPY_NS: u64 = 5000000000
+/// A question for the clipboard goes away after this. Programs don't wait longer.
+const ASK_NS: u64 = 15000000000
+const LARGEST_COPY: u64 = 1000000
+
+pub fn is_recent(touched: u64, now: u64) -> bool { touched > 0 && now - touched < COPY_NS }
+
+pub struct Held {
+    pub id: u64
+    pub session: ui.terminal.LocalSession
+}
+
+/// The running shells. They live beside the model of the window, as each must be closed by hand
+/// and `ui.app` wants a model that it can drop.
+pub struct Live {
+    pub list: Vec<Held> = []
+}
+
+fn Live.at(l: Live, id: u64) -> Option<u64> {
+    for i in 0..l.list.len() {
+        if l.list[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Ends all shells.
+pub fn Live.close(move l: Live) needs { Desk } {
+    let Live { list } = move l
+    list.drain_with({ move h =>
+        let Held { id: _, session } = move h
+        let _ = ui.terminal.LocalSession.kill_and_close(move session)
+    })
+}
+
+pub fn blank(id: u64, vm: str, number: u64) -> Term {
+    Term { id, vm: vm.clone(), number, tab: id, pane: ui.terminal.PaneState.new(24, 80, .Dark) }
+}
+
+/// The lowest number that no terminal of this sandbox has.
+pub fn next_number(terms: Vec<Term>, vm: str) -> u64 {
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < terms.len() {
+        if terms[i].vm == vm && terms[i].number == n {
+            n += 1
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+/// Points between two panes.
+pub const GAP: f32 = 1.0
+
+/// The size of the pane at `path` in a tab of this size.
+pub fn size_at(path: str, width: f32, height: f32) -> (f32, f32) {
+    let w = width
+    let h = height
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == 'l' || c == 'r' { w = (w - GAP) / 2.0 } else { h = (h - GAP) / 2.0 }
+    }
+    (w, h)
+}
+
+/// The other half of the last split of `path`.
+pub fn sibling(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let end = path.len() - 1
+    let other = if path.ends_with("l") { "r" } else if path.ends_with("r") { "l" } else if path.ends_with("t") { "b" } else { "t" }
+    "${path[..end]}$other"
+}
+
+/// Where a pane is after the one at `closed` went: its sibling gets the room.
+pub fn without(path: str, closed: str) -> str {
+    let near = sibling(closed)
+    if near.is_empty() || !path.starts_with(near) {
+        return path.clone()
+    }
+    "${near[..near.len() - 1]}${path[near.len()..]}"
+}
+
+/// Cmd-D splits to the right (false), Cmd-Shift-D down (true).
+pub fn split_wish(e: ui.InputEvent) -> Option<bool> {
+    if e.kind is .Key { key: .Char { ch }, repeat } && !repeat && e.mods.cmd && !e.mods.ctrl && !e.mods.opt && (ch == KEY_D || ch == KEY_SHIFT_D) {
+        return .Some(e.mods.shift || ch == KEY_SHIFT_D)
+    }
+    .None
+}
+
+/// Starts the shell, in a pane of this size.
+pub fn Term.start(mut t: Term, mut l: Live, width: f32, height: f32) needs { Desk } fails { bloovm.host.Problem } {
+    let size = t.pane.metrics.grid_for(width, height)
+    t.pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    t.fit(width, height)
+    try {
+        let me = std.sys.Process.self_path()?
+        let session = ui.terminal.LocalSession.spawn_with_env(me, ["shell", t.vm.clone()], "/", size, [("TERM", "xterm-256color")])?
+        t.fd = session.wait_handle().as_raw_fd()
+        l.list.push(Held { id: t.id, session: move session })
+    } catch {
+        e => fail bloovm.host.from_io("Terminal", e)
+    }
+}
+
+pub fn Term.fit(mut t: Term, width: f32, height: f32) needs { std.sys.Clock } {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(.Resize { width_pt: width, height_pt: height }, std.sys.Clock.now(), mut actions)
+}
+
+/// The first character of the titles that the shell makes at each prompt and command (`zshrc`), a word joiner.
+/// Without it they would replace the title that someone asked for as soon as the command ends.
+const USUAL: str = "\u{2060}"
+
+/// What a program asked for, until it asks for another or for none. Else its file, its folder or command, its number.
+pub fn Term.title(t: Term) -> str {
+    if !t.asked.is_empty() {
+        t.asked.clone()
+    } else if !t.file.is_empty() {
+        bloovm.files.base(t.file)
+    } else if !t.usual.is_empty() {
+        t.usual.clone()
+    } else {
+        "Terminal ${t.number}"
+    }
+}
+
+pub fn Term.name(mut t: Term, title: str) {
+    if title.starts_with(USUAL) {
+        t.usual = title[USUAL.len()..].trim().clone()
+    } else {
+        t.asked = title.trim().clone()
+    }
+}
+
+/// The folder that its shell is in.
+pub fn Term.cwd(t: Term) -> str { if t.place.is_empty() { bloovm.files.cwd_of(t.pane.published_cwd()) } else { t.place.clone() } }
+
+/// Makes it an editor for one file. It ends with the editor.
+pub fn Term.edit(mut t: Term, path: str, place: str) {
+    t.file = path.clone()
+    t.place = place.clone()
+    t.first = " exec $${EDITOR:-vi} ${bloovm.files.quoted(path)}\r"
+}
+
+/// True while it asks whether to paste.
+pub fn Term.asks(t: Term) -> bool { t.pane.overlay is .SafePaste(_) }
+
+pub fn Term.is_live(t: Term) -> bool { t.fd is .Some(_) }
+
+/// Takes what the shell printed, without waiting. Says whether the shell is still there;
+/// false means that it ended as it should and the terminal can go.
+pub fn Term.pump(mut t: Term, mut l: Live) -> bool needs { Desk } {
+    let now = std.sys.Clock.now()
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let has_ended = false
+    if l.at(t.id) is .Some(i) {
+        // The rest of a large paste: the shell takes only some of it at once.
+        if l.list[i].session.has_pending_tx() {
+            let _ = l.list[i].session.flush_tx() catch { std.sys.IoError { .. } => 0 }
+        }
+        let part = std.bytes.Bytes.new()
+        // A shell that prints without end must not stop the window.
+        for _ in 0..16 {
+            part.clear()
+            let r = l.list[i].session.poll_read(mut part) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
+            t.pane.feed(part.view_of(), now, mut actions)
+            if part.len() > 0 && !t.first.is_empty() {
+                let _ = l.list[i].session.send(std.bytes.of_str(t.first).view_of()) catch { std.sys.IoError { .. } => 0 }
+                t.first = ""
+            }
+            match r {
+                .Ready(_) => {}
+                .Pending => break
+                .Eof => {
+                    has_ended = true
+                    break
+                }
+            }
+        }
+    }
+    t.pane.tick(now, mut actions)
+    if t.wants_clipboard is .Some(at) && now - at > ASK_NS {
+        t.wants_clipboard = .None
+    }
+    t.carry_out(mut l, actions, false)
+    if !has_ended {
+        return true
+    }
+    if t.end(mut l, false) {
+        return false
+    }
+    let rest: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(std.bytes.of_str("\r\n\x1b[2mThe shell ended.\x1b[0m\r\n").view_of(), now, mut rest)
+    true
+}
+
+/// Ends the shell and says whether it ended well.
+pub fn Term.end(mut t: Term, mut l: Live, by_force: bool) -> bool needs { Desk } {
+    let .Some(i) = l.at(t.id) else { return true }
+    t.fd = .None
+    try {
+        let Held { id: _, session } = l.list.remove(i)?
+        let status = if by_force { ui.terminal.LocalSession.kill_and_close(move session) } else { ui.terminal.LocalSession.close(move session) }
+        status.is_success()
+    } catch {
+        std.NotFound { .. } => true
+    }
+}
+
+/// A key, a click or a turn of the wheel in the pane.
+pub fn Term.input(mut t: Term, mut l: Live, e: ui.InputEvent) needs { Desk } {
+    if e.kind is .Focus | .Blur {
+        t.has_keys = e.kind is .Focus
+    }
+    if e.kind is .Key { .. } | .Text { .. } | .Down { .. } {
+        t.touched = std.sys.Clock.now()
+    }
+    let .Some(i) = translate(e, t.pane.metrics, t.pane.term.size(), mut t.scrolled) else { return }
+    t.give(mut l, i)
+}
+
+/// Text from the clipboard, or a path. Several lines are asked about first.
+pub fn Term.put(mut t: Term, mut l: Live, text: str) needs { Desk } { t.give(mut l, .Paste(text.clone())) }
+
+/// True while the shell has not taken all of a paste.
+pub fn Live.is_sending(l: Live) -> bool { l.list.any(|h| h.session.has_pending_tx()) }
+
+/// Another terminal has the keyboard now. A split moves panes, and then `ui` sends no `Blur`.
+pub fn Term.lose_keys(mut t: Term, mut l: Live) needs { Desk } {
+    if t.has_keys {
+        t.has_keys = false
+        t.give(mut l, .Focus(false))
+    }
+}
+
+fn Term.give(mut t: Term, mut l: Live, i: ui.terminal.PaneInput) needs { Desk } {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(i, std.sys.Clock.now(), mut actions)
+    t.carry_out(mut l, actions, true)
+}
+
+/// `by_person` tells a click or key from what the guest printed. A guest may be hostile: only the
+/// person gets at the clipboard and the browser of the Mac.
+fn Term.carry_out(mut t: Term, mut l: Live, actions: Vec<ui.terminal.PaneAction>, by_person: bool) needs { Desk } {
+    let wants_paste = false
+    let is_used = t.has_keys && is_recent(t.touched, std.sys.Clock.now())
+    for a in actions {
+        match a {
+            .SendBytes(b) => t.send(mut l, b.view_of())
+            .ResizePty { size, pixels } => {
+                if l.at(t.id) is .Some(i) {
+                    l.list[i].session.resize(size, pixels) catch { std.sys.IoError { .. } => {} }
+                }
+            }
+            .CopyText(text) => {
+                // OSC 52 too: what vim or tmux copies comes right after a key.
+                if by_person || is_used && text.len() <= LARGEST_COPY {
+                    bloovm.host.copy(text) catch { bloovm.host.Problem { .. } => {} }
+                }
+            }
+            .OpenLink(.Url(url)) => {
+                if by_person && is_web(url) {
+                    bloovm.host.tool("/usr/bin/open", [url.clone()]) catch { bloovm.host.Problem { .. } => {} }
+                }
+            }
+            .TitleChanged(title) => t.name(title)
+            .RequestPaste => wants_paste = by_person
+            .OscExt(.Clipboard { selection: _, data: .None, term: _ }) => {
+                if is_used {
+                    t.wants_clipboard = .Some(std.sys.Clock.now())
+                }
+            }
+            _ => {}
+        }
+    }
+    if wants_paste {
+        let text = bloovm.host.pasted()
+        if !text.is_empty() {
+            t.put(mut l, text)
+        }
+    }
+}
+
+/// The answer of the person to a program that asked for the clipboard.
+pub fn Term.answer(mut t: Term, mut l: Live, is_yes: bool) needs { Desk } {
+    if is_yes && t.wants_clipboard is .Some(_) {
+        let text = std.enc.base64_str(bloovm.host.pasted(), .Standard)
+        t.send(mut l, std.bytes.of_str("\x1b]52;c;$text\x1b\\").view_of())
+    }
+    t.wants_clipboard = .None
+}
+
+fn Term.send(t: Term, mut l: Live, bytes: [u8]) needs { Desk } {
+    if l.at(t.id) is .Some(i) {
+        // A full queue means a shell that reads nothing: the keys are lost, as in any terminal.
+        let _ = l.list[i].session.send(bytes) catch { std.sys.IoError { .. } => 0 }
+    }
+}
+
+pub fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+/// Which events the pane keeps. The others, such as Cmd-Q, stay with the window.
+pub fn wants(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Key { key, .. } => {
+            if !e.mods.cmd {
+                return true
+            }
+            match key {
+                .Char { ch } => ch == KEY_C || ch == KEY_V || ch == KEY_F
+                .Up | .Down => true
+                _ => false
+            }
+        }
+        .KeyUp { .. } | .Mods => false
+        _ => true
+    }
+}
+
+fn mods(m: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl, super_key: m.cmd }
+}
+
+fn button(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+pub fn key(k: ui.KeyIn) -> Option<vt.Key> {
+    match k {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32))
+        .Insert => .Some(.Insert)
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}
+
+/// An event of the window in the words of the terminal.
+pub fn translate(e: ui.InputEvent, metrics: ui.terminal.CellMetrics, size: vt.GridSize, mut scrolled: f32) -> Option<ui.terminal.PaneInput> {
+    let (col, row) = metrics.hit_cell(e.x, e.y, size)
+    let m = mods(e.mods)
+    match e.kind {
+        .Key { key: k, repeat } => {
+            if e.mods.cmd {
+                return match k {
+                    .Char { ch } => if ch == KEY_C { .Some(.Copy) } else if ch == KEY_V { .Some(.Paste("")) } else { .Some(.OpenFind) }
+                    .Up => .Some(.JumpPrompt(-1))
+                    .Down => .Some(.JumpPrompt(1))
+                    _ => .None
+                }
+            }
+            let is_plain_space = k is .Space && !e.mods.ctrl && !e.mods.opt
+            if is_plain_space {
+                return .Some(.Commit { text: " ", composed: false, repeat })
+            }
+            let .Some(it) = key(k) else { return .None }
+            .Some(.Key(vt.KeyEvent { key: it, mods: m, action: if repeat { .Repeat } else { .Press } }))
+        }
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Down { button: b, clicks } => .Some(.PointerDown {
+            button: button(b), col, row, x_pt: e.x, y_pt: e.y, mods: m
+            clicks: if clicks >= 3 { .Triple } else if clicks == 2 { .Double } else { .Single }
+        })
+        .Move => .Some(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods: m })
+        .Up { button: b } => .Some(.PointerUp { button: button(b), col, row, x_pt: e.x, y_pt: e.y, mods: m })
+        .Wheel { dy, .. } => {
+            // Half lines add up, so that a slow finger scrolls too.
+            scrolled -= dy / metrics.cell_h
+            let lines = std.f32.trunc(scrolled)
+            scrolled -= lines
+            if lines == 0.0 { .None } else { .Some(.Scroll { delta_lines: lines.to_i64(), mods: m, col, row, x_pt: e.x, y_pt: e.y }) }
+        }
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}

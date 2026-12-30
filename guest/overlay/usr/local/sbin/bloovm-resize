@@ -1,0 +1,3 @@
+#!/bin/sh
+# bloovm-resize NAME ROWS COLS: tells a shell that its window has another size.
+exec stty -F "$(cat "/run/bloovm-shell/$1")" rows "$2" cols "$3"

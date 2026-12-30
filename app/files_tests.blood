@@ -1,0 +1,64 @@
+namespace bloovm.files
+
+const ANSWER: str = "r\t/root/shop\nd\t\ne\tzoo\ne\tsrc/\ne\tApp/\ne\t.env\ne\t.git/\nd\tsrc\ne\tmain.go\ne\tr\tb\ns\t M src/main.go\ns\t?? zoo\ns\tA  .env\n"
+
+test "folders come first, open ones with what is in them" {
+    let t = Tree {}
+    t.take(ANSWER)
+    assert t.root == "/root/shop"
+    let r = t.rows()
+    assert r.len() == 4
+    assert r[0].name == "App"
+    assert r[1].name == "src"
+    assert r[1].mark == "M"
+    assert r[2].mark == "A"
+    assert r[3].mark == "U"
+    t.toggle("src")
+    let o = t.rows()
+    assert o.len() == 6
+    assert o[2].path == "src/main.go"
+    assert o[2].depth == 1
+    assert o[2].mark == "M"
+    // Another place has other folders.
+    t.take("r\t/root\nd\t\n")
+    assert t.open.is_empty()
+    // Nothing came, so what is there stays.
+    t.take("")
+    assert t.root == "/root"
+}
+
+test "closing a folder closes those inside" {
+    let t = Tree { open: ["a", "a/b", "ab"] }
+    t.toggle("a")
+    assert t.open.len() == 1
+    assert t.open[0] == "ab"
+}
+
+test "git's letters" {
+    assert letter("??") == "U"
+    assert letter("UU") == "C"
+    assert letter("AM") == "A"
+    assert letter(" D") == "D"
+    assert letter("MM") == "M"
+}
+
+test "paths" {
+    assert parent("a/b/c") == "a/b"
+    assert parent("a") == ""
+    assert base("a/b") == "b"
+    assert quoted("/a/b-1.txt") == "/a/b-1.txt"
+    assert quoted("/a b") == "'/a b'"
+    assert quoted("/a$$(x)") == "'/a$$(x)'"
+    assert cwd_of("file://k3s/root/a%20b") == "/root/a b"
+    assert cwd_of("file://k3s/%zz%4") == "/%zz%4"
+    assert cwd_of("/srv") == "/srv"
+    assert cwd_of("") == "/root"
+}
+
+test "changes quote what they get" {
+    assert change("delete", "/a'; x", "") == .Some("rm -rf '/a'\\''; x'")
+    assert change("nonsense", "/a", "") is .None
+    assert name_problem("a b") is .None
+    assert name_problem("../x") is .Some(_)
+    assert name_problem("..") is .Some(_)
+}

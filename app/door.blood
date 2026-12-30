@@ -1,0 +1,347 @@
+/// The Docker socket on the Mac. It passes everything on to the Docker of the sandbox. If a container needs a
+/// folder of the Mac, it is shared first, as Docker would mount an empty one. Only programs of the Mac come
+/// through here, so nothing inside the sandbox can ask for a folder.
+///
+/// One request goes over each connection: every head says `Connection: close`, but for those that turn into
+/// something else (`docker exec`, builds), so that the next request is looked at too.
+namespace bloovm.door
+
+const LISTENER: u64 = 9223372036854775808
+/// No more than this waits in memory for a side that is slow.
+const FULL: u64 = 262144
+const LONGEST_HEAD: u64 = 65536
+const LONGEST_BODY: u64 = 33554432
+
+struct Link {
+    server: i32 = -1
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    client_ended: bool = false
+    server_ended: bool = false
+    up_shut: bool = false
+}
+
+pub struct Head {
+    pub method: str = ""
+    pub path: str = ""
+    /// With the empty line at its end.
+    pub len: u64 = 0
+    pub body: u64 = 0
+    pub is_chunked: bool = false
+    pub is_upgrade: bool = false
+}
+
+/// `.None` until the whole head is there.
+pub fn head_of(text: str) -> Option<Head> {
+    let end = text.find("\r\n\r\n") catch { _ => return .None }
+    let h = Head { len: end + 4 }
+    let is_first = true
+    let top = text[..end].clone()
+    for line in top.split("\r\n") {
+        if is_first {
+            is_first = false
+            let words = [w.clone() for w in line.split(" ")]
+            if words.len() > 1 {
+                h.method = words[0].clone()
+                h.path = words[1].clone()
+            }
+            continue
+        }
+        let l = std.text.lower(line)
+        if l.starts_with("content-length:") {
+            h.body = std.num.parse_u64(l[15..].trim()) ?? 0
+        } else if l.starts_with("transfer-encoding:") {
+            h.is_chunked = l.contains("chunked")
+        } else if l.starts_with("upgrade:") {
+            h.is_upgrade = true
+        }
+    }
+    .Some(h)
+}
+
+/// The head as it goes on.
+pub fn closing(head: str, is_upgrade: bool) -> str {
+    if is_upgrade {
+        return head.clone()
+    }
+    let out = ""
+    let top = head[..head.len() - 4].clone()
+    for line in top.split("\r\n") {
+        if !std.text.lower(line).starts_with("connection:") {
+            out.push(line)
+            out.push("\r\n")
+        }
+    }
+    "${out}Connection: close\r\n\r\n"
+}
+
+/// Whether a request makes a container. Only this one tells what to share: the answer of Docker about a
+/// container that exists comes from the sandbox, which must not choose a folder.
+pub fn is_create(method: str, path: str) -> bool {
+    let p = [x.clone() for x in bloovm.share.before(path, "?").split("/")]
+    // "", maybe a version, "containers", "create"
+    let at: u64 = if p.len() > 1 && p[1].starts_with("v") { 2 } else { 1 }
+    method == "POST" && p.len() == at + 2 && p[at] == "containers" && p[at + 1] == "create"
+}
+
+/// The data of a chunked body, or `.None` until its end is there.
+pub fn dechunk(text: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let rest = text[at..]
+        let line = rest.find("\r\n") catch { _ => return .None }
+        let digits = rest[..line].clone()
+        let size = std.num.parse_u64_radix(bloovm.share.before(digits, ";"), 16) catch { _ => return .Some("") }
+        if size == 0 {
+            return .Some(out)
+        }
+        if rest.len() < line + 2 + size + 2 {
+            return .None
+        }
+        out.push(rest[line + 2..line + 2 + size])
+        at += line + 2 + size + 2
+    }
+    .None
+}
+
+fn refusal(text: str) -> str {
+    let body = "{\"message\":${std.json.encode("bloovm: $text")}}"
+    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+fn raw_socket(name: str) -> str needs { std.sys.Env } { "${bloovm.host.dir_of(name)}/dockerd.sock" }
+
+struct Door {
+    name: str
+    links: Map<i32, Link>
+    /// The connection to Docker, with that of the client.
+    clients: Map<i32, i32>
+}
+
+/// Serves until the socket is taken away. This is `bloovm _door NAME`.
+pub fn run(name: str) needs { bloovm.host.Mac, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "${bloovm.host.dir_of(name)}/docker.sock"
+    bloovm.host.delete_file(path)
+    let listener = std.sys.Unix.listen_with_mode(path, 128, 384)?
+    let raw = std.os.into_raw(move listener)
+    let l = std.os.from_raw(raw)
+    std.sys.Net.set_nonblocking(l, true) catch { _ => {} }
+    let _ = std.os.into_raw(move l)
+    let poll = std.sys.Poll.open()?
+    defer bloovm.host.close_poll(mut poll)
+    watch(mut poll, raw, LISTENER, true, false)
+    let d = Door { name: name.clone(), links: Map.new(), clients: Map.new() }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+        for e in events {
+            if e.token.raw == LISTENER {
+                d.accept(mut poll, raw)
+            } else {
+                d.turn(mut poll, (e.token.raw - 1).to_i32(), e.readable || e.hangup || e.error)
+            }
+        }
+    }
+}
+
+fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, reads: bool, writes: bool) needs { std.sys.Poll } {
+    let i = std.sys.Interest.empty()
+    if reads {
+        i = i.with(.Readable)
+    }
+    if writes {
+        i = i.with(.Writable)
+    }
+    let t = std.sys.Token { raw: token }
+    if i.is_empty() {
+        std.sys.Poll.deregister(mut poll, fd) catch { _ => {} }
+        return
+    }
+    std.sys.Poll.modify(mut poll, fd, t, i) catch {
+        _ => { std.sys.Poll.register(mut poll, fd, t, i) catch { _ => {} } }
+    }
+}
+
+enum Step { Moved { n: u64 }, Blocked, Over }
+
+fn step_of(e: std.sys.IoError) -> Step {
+    match e.kind {
+        .WouldBlock => .Blocked
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Over }
+        _ => .Over
+    }
+}
+
+fn read(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Over } else { .Moved { n } }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Writes what it can. False if the other side is gone.
+fn flush(fd: i32, mut from: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let at: u64 = 0
+    let is_there = true
+    while at < from.len() {
+        let put: Step = try { .Moved { n: std.sys.Net.send_from(f, from, at)? } } catch { e => step_of(e) }
+        match put {
+            .Moved { n } => at += n
+            .Blocked => break
+            .Over => {
+                is_there = false
+                break
+            }
+        }
+    }
+    from.consume(at)
+    let _ = std.os.into_raw(move f)
+    is_there
+}
+
+fn shut(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.shutdown_write(f) catch { _ => {} }
+    let _ = std.os.into_raw(move f)
+}
+
+fn close(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) catch { _ => {} }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+fn Door.accept(mut d: Door, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .None => return
+            .Some(c) => {
+                let fd = std.os.into_raw(move c)
+                d.links.insert(fd, Link { up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() })
+                watch(mut poll, fd, fd.to_u64() + 1, true, false)
+            }
+        }
+    }
+}
+
+/// Something happened at `fd`, a side of a link.
+fn Door.turn(mut d: Door, mut poll: std.sys.Poller, fd: i32, reads: bool) needs { bloovm.host.Mac, std.sys.Stdio } {
+    let client = d.clients.get(fd) ?? fd
+    let .Some(l) = d.links.remove(client) else { return }
+    let is_well = true
+    if reads && fd == client && !l.client_ended && l.up.len() < LONGEST_BODY + LONGEST_HEAD {
+        if read(fd, mut l.up) is .Over {
+            l.client_ended = true
+        }
+    } else if reads && fd != client && !l.server_ended {
+        if read(fd, mut l.down) is .Over {
+            l.server_ended = true
+        }
+    }
+    if l.server < 0 && l.down.len() == 0 && !l.server_ended {
+        d.begin(mut l)
+        if l.server >= 0 {
+            d.clients.insert(l.server, client)
+        } else if l.client_ended && l.down.len() == 0 {
+            is_well = false
+        }
+    }
+    if l.server >= 0 && l.up.len() > 0 && !flush(l.server, mut l.up) {
+        // Docker can have answered already.
+        l.up.clear()
+        l.client_ended = true
+    }
+    if l.down.len() > 0 && !flush(client, mut l.down) {
+        is_well = false
+    }
+    if l.server >= 0 && l.client_ended && l.up.len() == 0 && !l.up_shut {
+        l.up_shut = true
+        shut(l.server)
+    }
+    if !is_well || (l.server_ended && l.down.len() == 0) {
+        if l.server >= 0 {
+            let _ = d.clients.remove(l.server)
+            close(mut poll, l.server)
+        }
+        close(mut poll, client)
+        return
+    }
+    let is_open = l.server >= 0
+    watch(mut poll, client, client.to_u64() + 1, !l.client_ended && !l.server_ended && (!is_open || l.up.len() < FULL), l.down.len() > 0)
+    if is_open {
+        watch(mut poll, l.server, l.server.to_u64() + 1, !l.server_ended && l.down.len() < FULL, l.up.len() > 0)
+    }
+    d.links.insert(client, move l)
+}
+
+/// Once enough of a request is there: shares what it needs, and connects it to Docker or refuses it.
+fn Door.begin(d: Door, mut l: Link) needs { bloovm.host.Mac, std.sys.Stdio } {
+    let whole = l.up.view_of()
+    let seen = std.sys.decode_utf8_lossy(whole[..std.num.min(whole.len(), LONGEST_HEAD)].to_vec())
+    let .Some(h) = head_of(seen) else {
+        if whole.len() >= LONGEST_HEAD {
+            l.down.push_bytes(std.bytes.of_str(refusal("This request is too long.")).view_of())
+            l.server_ended = true
+        }
+        return
+    }
+    // The facts are some seconds old, so the guest has the last word.
+    if bloovm.host.facts(d.name).docker is .Off && !(bloovm.host.exec_text(d.name, "docker version >/dev/null 2>&1", 5) is .Some(a) && a.0 == 0) {
+        l.down.push_bytes(std.bytes.of_str(refusal("Docker is off in ${d.name}. Turn it on with: bloovm docker ${d.name} on")).view_of())
+        l.server_ended = true
+        return
+    }
+    let about = ""
+    if is_create(h.method, h.path) {
+        if h.body > LONGEST_BODY || whole.len() > LONGEST_BODY {
+            l.down.push_bytes(std.bytes.of_str(refusal("This request is too long.")).view_of())
+            l.server_ended = true
+            return
+        }
+        let body = std.sys.decode_utf8_lossy(whole[h.len..].to_vec())
+        if h.is_chunked {
+            let .Some(b) = dechunk(body) else { return }
+            about = b
+        } else {
+            if whole.len() < h.len + h.body {
+                return
+            }
+            about = body
+        }
+    }
+    if !about.is_empty() {
+        let (sources, project) = bloovm.share.wanted(about)
+        try { bloovm.share.provide_for(d.name, sources, project)? } catch {
+            bloovm.host.Problem { text } => {
+                std.sys.Stdio.eprintln(text)
+                l.down.push_bytes(std.bytes.of_str(refusal(text)).view_of())
+                l.server_ended = true
+                return
+            }
+        }
+    }
+    let rest = whole[h.len..].to_vec()
+    let top = seen[..h.len].clone()
+    let head = closing(top, h.is_upgrade)
+    l.up.clear()
+    l.up.push_bytes(std.bytes.of_str(head).view_of())
+    l.up.push_bytes(rest)
+    try {
+        let s = std.sys.Unix.connect(raw_socket(d.name))?
+        std.sys.Net.set_nonblocking(s, true) catch { _ => {} }
+        l.server = std.os.into_raw(move s)
+    } catch {
+        std.sys.IoError { .. } => {
+            l.down.push_bytes(std.bytes.of_str(refusal("Docker does not answer. See: bloovm status ${d.name}")).view_of())
+            l.server_ended = true
+        }
+    }
+}

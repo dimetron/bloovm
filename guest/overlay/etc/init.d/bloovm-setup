@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+description="Fits the system to this sandbox: its disk size, name and shared memory"
+depend() { need localmount; before networking hostname; }
+start() {
+    ebegin "Setting up the sandbox"
+    # The disk is a clone of the base image, made larger by the Mac.
+    resize2fs /dev/vda >/dev/null 2>&1
+    name=$(sed -n 's/.*bloovm\.name=\([a-z0-9-]*\).*/\1/p' /proc/cmdline)
+    echo "${name:-bloovm}" > /etc/hostname
+    printf '127.0.0.1 localhost %s\n::1 localhost\n' "${name:-bloovm}" > /etc/hosts
+    printf '192.168.127.254 host.docker.internal\n' >> /etc/hosts
+    # Clones must not share one identity.
+    [ -s /etc/machine-id ] || tr -d - < /proc/sys/kernel/random/uuid > /etc/machine-id
+    # kubelet and mounts of pods need shared propagation.
+    mount --make-rshared /
+    # The folders of the Mac, before Docker starts containers that use them.
+    modprobe virtiofs
+    mkdir -p /run/bloovm
+    mount -t virtiofs -o ro bloovm /run/bloovm && sh /run/bloovm/sbin/bloovm-mounts
+    eend 0
+}

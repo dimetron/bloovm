@@ -1,0 +1,6 @@
+{
+  "containerd": "/run/containerd/containerd.sock",
+  "containerd-namespace": "k8s.io",
+  "host-gateway-ips": ["192.168.127.254"],
+  "features": { "containerd-snapshotter": true }
+}

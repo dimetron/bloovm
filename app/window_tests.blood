@@ -1,0 +1,64 @@
+namespace bloovm.window
+
+fn row(name: str, k3s: bloovm.model.Service) -> Row {
+    Row {
+        config: bloovm.model.Config { name: name.clone() }
+        state: bloovm.model.State {}
+        facts: bloovm.model.Facts { k3s }
+    }
+}
+
+test "bars stay between nothing and full" {
+    assert share(0, 0) == 0.0
+    assert share(1, 2) == 0.5
+    assert share(9, 2) == 1.0
+    assert load_share("2.0", 4) == 0.5
+    assert load_share("99", 4) == 1.0
+    assert load_share("", 4) == 0.0
+    assert load_share("1", 0) == 1.0
+}
+
+test "the selected sandbox" {
+    let m = Model { rows: [row("a", .Off), row("b", .Ready)], selected: "b" }
+    let .Some(r) = m.current() else { std.test.fail_msg("none"); return }
+    assert r.config.name == "b"
+    m.selected = "gone"
+    assert m.current() is .None
+}
+
+test "the Docker switch follows the wish, then the guest" {
+    let m = Model { rows: [row("a", .Off)], docker_wish: .Some(("a", false)) }
+    assert !m.docker_on(m.rows[0])
+    m.rows[0].facts.docker = .Ready
+    assert !m.docker_on(m.rows[0])
+    m.docker_wish = .None
+    assert m.docker_on(m.rows[0])
+    m.rows[0].facts.docker = .Off
+    assert !m.docker_on(m.rows[0])
+}
+
+test "the k3s button shows the wish of its own sandbox only" {
+    let m = Model { rows: [row("a", .Off), row("b", .Off)], k3s_wish: .Some(("a", true)) }
+    assert m.k3s_on(m.rows[0])
+    assert !m.k3s_on(m.rows[1])
+    m.k3s_wish = .None
+    assert !m.k3s_on(m.rows[0])
+}
+
+test "a failed image tells its reason once" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOOVM_HOME", "/s")
+        std.sys.Fs.make_dir_all("/s")?
+        let m = Model { awaits_image: true }
+        std.sys.write_text("/s/image.log", "Downloading Alpine Linux\n")?
+        refresh(mut m)
+        assert m.problem == ""
+        assert m.awaits_image
+        std.sys.write_text("/s/image.log", "Downloading Alpine Linux\nbloovm: no network\n")?
+        refresh(mut m)
+        assert m.problem == "no network"
+        m.problem = ""
+        refresh(mut m)
+        assert m.problem == ""
+    }
+}

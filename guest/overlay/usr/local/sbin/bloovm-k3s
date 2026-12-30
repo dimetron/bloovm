@@ -1,0 +1,9 @@
+#!/bin/sh
+# bloovm-k3s on|off: the choice is kept on the disk of the sandbox.
+case "$1" in
+    on)  rc-update add k3s default >/dev/null && rc-service k3s start ;;
+    off) rc-update del k3s default >/dev/null; rc-service k3s stop
+         # Pods belong to containerd, not to k3s, so they would go on.
+         crictl pods -q | xargs -r crictl rmp -f >/dev/null 2>&1; true ;;
+    *)   echo "usage: bloovm-k3s on|off" >&2; exit 2 ;;
+esac

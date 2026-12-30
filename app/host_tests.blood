@@ -1,0 +1,74 @@
+namespace bloovm.host
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(bloovm.bundle.parent(path))?
+    std.sys.write_text(path, text)?
+}
+
+fn why(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let _ = config(name)?
+        ""
+    } catch { Problem { text } => text }
+}
+
+test "the state folder" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/Users/me")
+        assert home() == "/Users/me/.bloovm"
+        std.sys.Env.TestControl.set("BLOOVM_HOME", "/s")
+        assert home() == "/s"
+        assert dir_of("a") == "/s/vms/a"
+        assert exports("a") == "export DOCKER_HOST='unix:///s/vms/a/docker.sock'\nexport KUBECONFIG='/s/vms/a/kubeconfig.yaml'\n"
+    }
+}
+
+test "only whole sandboxes are listed, sorted" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOOVM_HOME", "/s")
+        assert names().is_empty()
+        put("/s/vms/b/config.json", "{}")?
+        put("/s/vms/a/config.json", "{}")?
+        put("/s/vms/half/disk.img", "")?
+        put("/s/vms/Bad Name/config.json", "{}")?
+        put("/s/vms/file", "")?
+        let n = names()
+        assert n.len() == 2
+        assert n[0] == "a"
+        assert n[1] == "b"
+    }
+}
+
+test "problems with a sandbox are told in words" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOOVM_HOME", "/s")
+        assert why("../x").contains("is not a name of a sandbox")
+        assert why("gone") == "There is no sandbox \"gone\"."
+        put("/s/vms/bad/config.json", "not json")?
+        assert why("bad").contains("can't be read")
+        put("/s/vms/good/config.json", "{\"name\":\"good\",\"cpus\":2}")?
+        assert why("good") == ""
+        assert config("good")?.cpus == 2
+    }
+}
+
+test "the image counts only when it is complete" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOOVM_HOME", "/s")
+        put("/s/image/base.img", "")?
+        assert !has_image()
+        put("/s/image/done", "")?
+        assert has_image()
+    }
+}
+
+test "a live state without its supervisor is a failure" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOOVM_HOME", "/s")
+        assert state("a").phase is .Stopped
+        put("/s/vms/a/state.json", "{\"phase\":\"Ready\",\"detail\":\"\",\"api_port\":1,\"boot_ms\":1}")?
+        assert state("a").phase is .Failed
+        put("/s/vms/a/state.json", "{\"phase\":\"Stopped\",\"detail\":\"\",\"api_port\":1,\"boot_ms\":1}")?
+        assert state("a").phase is .Stopped
+    }
+}

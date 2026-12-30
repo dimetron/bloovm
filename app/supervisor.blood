@@ -1,0 +1,348 @@
+/// One process for each running sandbox. It starts the network (gvproxy) and the VM, asks the guest
+/// how it is, opens its ports on the Mac, and cleans up. The window only reads the files it writes.
+namespace bloovm.supervisor
+
+const GUEST_IP: str = "192.168.127.2"
+/// A guest that has not switched itself off by then is stopped the hard way.
+const STOP_LIMIT_S: u64 = 30
+const BOOT_LIMIT_S: u64 = 60
+const FIRST_API_PORT: u64 = 16443
+
+fn spawn(program: str, args: [str], log: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: true },
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+}
+
+/// The network helper lies beside this program.
+fn gvproxy() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    "${std.path.parent(me) ?? "."}/gvproxy"
+}
+
+/// Asks gvproxy to forward something of the Mac to the guest (`expose`), or to stop (`unexpose`).
+fn request(dir: str, verb: str, protocol: str, local: str, remote: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect("$dir/api.sock")?
+        defer std.sys.Net.close_quiet(move fd)
+        let body = "{\"local\":\"$local\",\"remote\":\"$remote\",\"protocol\":\"$protocol\"}"
+        std.sys.Net.send(fd, "POST /services/forwarder/$verb HTTP/1.0\r\nHost: gvproxy\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        let answer = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut answer)? > 0 {}
+        (answer.to_str() ?? "").starts_with("HTTP/1.0 200 ")
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// A port of the Mac's 127.0.0.1, so other computers can't use it.
+fn forward(dir: str, verb: str, local: u64, remote: u64) -> bool needs { std.sys.Unix, std.sys.Net } {
+    request(dir, verb, "tcp", "127.0.0.1:$local", "$GUEST_IP:$remote")
+}
+
+/// True if some program of the Mac answers there. macOS lets two programs listen on one port, one
+/// on all addresses and one on 127.0.0.1, so a successful listen proves nothing.
+pub fn is_taken(port: u64) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port.to_u16()), .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Whether a port of the guest can be on the Mac under the same number.
+fn is_free(port: u64) -> bool needs { std.sys.Net } { port >= bloovm.model.FIRST_FREE_PORT && !is_taken(port) }
+
+/// The program of this person that listens on a port of the Mac.
+fn holder(port: u64) -> str needs { std.sys.Process } {
+    let lsof = std.sys.command("/usr/sbin/lsof")
+    for a in ["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fc"] {
+        std.sys.arg(mut lsof, a)
+    }
+    try { bloovm.model.holder(std.sys.Process.run_status(lsof)?.stdout) } catch { std.sys.IoError { .. } => "" }
+}
+
+fn write(path: str, text: str) needs { std.sys.Fs } {
+    // Readers never see half a file.
+    try { std.sys.Fs.write_atomic(path, text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+struct Run {
+    name: str
+    dir: str
+    state: bloovm.model.State
+    /// Each published port of the guest, and whether it is open on the Mac.
+    forwards: Vec<bloovm.model.Forward>
+    has_kubeconfig: bool
+}
+
+fn Run.apply(mut r: Run, e: bloovm.model.Event, detail: str) needs { std.sys.Fs } {
+    if bloovm.model.next(r.state.phase, e) is .Some(p) {
+        r.state.phase = p
+        r.state.detail = detail.clone()
+        write("${r.dir}/state.json", std.json.encode(r.state))
+    }
+}
+
+/// Opens new ports of the guest on the Mac and closes those that are gone.
+fn Run.sync_ports(mut r: Run, ports: Vec<u64>) needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+    let kept: Vec<bloovm.model.Forward> = []
+    for f in r.forwards {
+        if ports.contains(f.port) {
+            kept.push(f.clone())
+        } else if f.open {
+            let _ = forward(r.dir, "unexpose", f.port, f.port)
+        }
+    }
+    for p in ports {
+        let known = false
+        for k in mut kept {
+            if k.port == p {
+                known = true
+                // The program that had it may be gone by now.
+                if !k.open && is_free(p) {
+                    k.open = forward(r.dir, "expose", p, p)
+                }
+            }
+        }
+        if !known {
+            let open = is_free(p) && forward(r.dir, "expose", p, p)
+            kept.push(bloovm.model.Forward { port: p, open, by: if open || p < bloovm.model.FIRST_FREE_PORT { "" } else { holder(p) } })
+        }
+    }
+    r.forwards = move kept
+}
+
+fn Run.open_api(mut r: Run) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    for p in FIRST_API_PORT..(FIRST_API_PORT + 200) {
+        if !is_taken(p) && forward(r.dir, "expose", p, 6443) {
+            r.state.api_port = p
+            return
+        }
+    }
+}
+
+/// One round: ask the guest, then make the Mac's side fit.
+fn Run.look(mut r: Run) -> bool needs { bloovm.host.Mac } {
+    let .Some(answer) = bloovm.host.exec_text(r.name, bloovm.model.LOOK, 15) else { return false }
+    let facts = bloovm.model.parse_facts(answer.1)
+    r.sync_ports(facts.ports)
+    if facts.k3s is .Ready && !r.has_kubeconfig {
+        if bloovm.host.exec_text(r.name, "cat /etc/rancher/k3s/k3s.yaml", 5) is .Some(k) && k.0 == 0 {
+            write("${r.dir}/kubeconfig.yaml", bloovm.model.kubeconfig(k.1, r.name, r.state.api_port))
+            try { bloovm.host.tool("/bin/chmod", ["600", "${r.dir}/kubeconfig.yaml"])? } catch { bloovm.host.Problem { .. } => {} }
+            try { bloovm.default.refresh(r.name)? } catch { bloovm.host.Problem { text } => write("${r.dir}/default.log", "bloovm: $text") }
+            r.has_kubeconfig = true
+        }
+    }
+    let text = answer.1.clone()
+    for f in r.forwards {
+        text.push("forward\t${f.port}\t${if f.open { "open" } else { "taken" }}\t${f.by}\n")
+    }
+    write("${r.dir}/facts", text)
+    true
+}
+
+fn saved_pid(path: str) -> u64 needs { std.sys.Fs } {
+    std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0
+}
+
+fn kill(pid: u64) needs { std.sys.Process } {
+    if pid > 1 {
+        try { std.sys.Process.kill(pid, 9)? } catch { std.os.Errno { .. } => {} }
+    }
+}
+
+/// True if process `pid` has `text` in its command line. A process ID alone may belong to anybody by now.
+fn is_process(pid: u64, text: str) -> bool needs { std.sys.Process } {
+    if pid <= 1 {
+        return false
+    }
+    let ps = std.sys.command("/bin/ps")
+    for a in ["-o", "command=", "-p", "$pid"] {
+        std.sys.arg(mut ps, a)
+    }
+    try { std.sys.Process.run_status(ps)?.stdout.contains(text) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Starts the socket for the `docker` of the Mac.
+fn open_door(name: str, dir: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let door = spawn(std.sys.Process.self_path()?, ["_door", name.clone()], "$dir/door.log")?
+    write("$dir/door.pid", "${door.pid()}")
+    door
+}
+
+/// A supervisor that was killed leaves its network and its VM behind, which still writes to the disk.
+fn end_orphans(dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let net = saved_pid("$dir/net.pid")
+    if is_process(net, "$dir/api.sock") {
+        kill(net)
+    }
+    let door = saved_pid("$dir/door.pid")
+    if is_process(door, "_door ") {
+        kill(door)
+    }
+    if !bloovm.host.is_locked("$dir/vm.lock") {
+        return true
+    }
+    // Whoever holds the lock is the VM.
+    kill(saved_pid("$dir/vm.pid"))
+    bloovm.host.wait_for(5) { => !bloovm.host.is_locked("$dir/vm.lock") }
+}
+
+/// Runs a sandbox from start to end. This is `bloovm _run NAME`.
+pub fn run(name: str) -> u8 needs { bloovm.host.Mac, std.sys.Stdio } {
+    let dir = bloovm.host.dir_of(name)
+    try {
+        let _ = bloovm.host.config(name)?
+        let lock = bloovm.host.own("$dir/supervisor.lock") catch {
+            _ => fail bloovm.host.Problem { text: "$name is running already" }
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        run_locked(name, dir)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let detail = "$path: ${kind.message()}"
+            std.sys.Stdio.eprintln(detail)
+            write("$dir/state.json", std.json.encode(bloovm.model.State { phase: .Failed, detail }))
+            1
+        }
+        bloovm.host.Problem { text } => {
+            std.sys.Stdio.eprintln(text)
+            1
+        }
+    }
+}
+
+fn run_locked(name: str, dir: str) needs { bloovm.host.Mac, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = Run { name: name.clone(), dir: dir.clone(), state: bloovm.model.State {}, forwards: [], has_kubeconfig: false }
+    r.apply(.Start, "")
+    if !end_orphans(dir) {
+        r.apply(.Died, "Its last VM is still running and can't be stopped.")
+        return
+    }
+    for f in ["api.sock", "net.sock", "exec.sock", "shell.sock", "docker.sock", "dockerd.sock", "door.log", "kubeconfig.yaml", "facts", "console.log", "vm.log", "network.log"] {
+        bloovm.host.delete_file("$dir/$f")
+    }
+    bloovm.share.prepare(name) catch {
+        bloovm.host.Problem { text } => {
+            r.apply(.Died, text)
+            return
+        }
+    }
+    let began = std.sys.Clock.now()
+
+    // gvproxy serves its control API inside the guest too, where it could open ports and sockets of
+    // the Mac. With a token that nobody knows it refuses everybody there.
+    let secret = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+    std.sys.write_text("$dir/api.token", std.enc.hex_str(secret))?
+    let net = spawn(gvproxy()?, [
+        "-api-token-file", "$dir/api.token",
+        "-listen", "unix://$dir/api.sock",
+        "-listen-vfkit", "unixgram://$dir/net.sock",
+        "-ssh-port", "-1",
+    ], "$dir/network.log")?
+    defer std.sys.IoChild.abort(move net)
+    write("$dir/net.pid", "${net.pid()}")
+    if !bloovm.host.wait_for(5, { => bloovm.host.exists("$dir/net.sock") && bloovm.host.exists("$dir/api.sock") }) {
+        r.apply(.Died, "The network did not start. See network.log.")
+        return
+    }
+    r.open_api()
+    // Docker goes through the network and not over vsock: `docker run -i` closes one direction and
+    // still wants the output, but libkrun then closes both.
+    if !request(dir, "expose", "unix", "$dir/dockerd.sock", "tcp://$GUEST_IP:2375") {
+        r.apply(.Died, "The socket of Docker could not be opened. See network.log.")
+        return
+    }
+
+    let door = open_door(name, dir)?
+    defer std.sys.IoChild.abort(move door)
+
+    let vm = spawn(std.sys.Process.self_path()?, ["_vm", name.clone()], "$dir/vm.log")?
+    // On every way out: a VM without a supervisor would go on writing to the disk.
+    defer std.sys.IoChild.abort(move vm)
+    write("$dir/vm.pid", "${vm.pid()}")
+
+    let stop_at: u64 = 0
+    let is_told = false
+    let looked_at: u64 = 0
+    while true {
+        if vm.try_wait()? is .Some(exit) {
+            if exit is .Code(0) {
+                r.apply(.Ended, "")
+            } else {
+                r.apply(.Died, "The VM ended with $exit. See vm.log and console.log.")
+            }
+            break
+        }
+        if net.try_wait()? is .Some(_) {
+            r.apply(.Died, "The network ended. See network.log.")
+            break
+        }
+        if door.try_wait()? is .Some(_) {
+            r.apply(.Died, "The socket of Docker ended. See door.log.")
+            break
+        }
+        let now = std.sys.Clock.now()
+        if bloovm.host.exists("$dir/stop") {
+            r.apply(.Stop, "")
+            if stop_at == 0 {
+                stop_at = now
+            }
+            // During the start nobody answers yet: ask again until somebody does.
+            is_told = is_told || bloovm.host.exec_text(name, "poweroff", 1) is .Some(_)
+            if now - stop_at > STOP_LIMIT_S * 1000000000 {
+                r.apply(.Died, "")
+                break
+            }
+        } else if r.state.phase is .Booting {
+            // A question that comes too early is lost, so ask a small one, often.
+            if bloovm.host.exec_text(name, "true", 1) is .Some(_) {
+                r.state.boot_ms = (std.sys.Clock.now() - began) / 1000000
+                let _ = bloovm.host.exec_text(name, bloovm.share.UPDATE, 15)
+                r.apply(.Answered, "")
+                let _ = r.look()
+                looked_at = std.sys.Clock.now()
+            } else if now - began > BOOT_LIMIT_S * 1000000000 {
+                r.apply(.Died, "Linux did not start within a minute. See console.log.")
+                break
+            }
+        } else if now - looked_at > 2000000000 {
+            let _ = r.look()
+            looked_at = std.sys.Clock.now()
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    bloovm.host.delete_file("$dir/stop")
+    bloovm.host.delete_file("$dir/facts")
+}
+
+/// The VM itself. This is `bloovm _vm NAME`, and it only returns if the VM can't start.
+pub fn machine(c: bloovm.model.Config, dir: str) -> bloovm.krun.Machine {
+    bloovm.krun.Machine {
+        name: c.name.clone(),
+        cpus: c.cpus,
+        memory_mib: c.memory_mib,
+        kernel: "$dir/vmlinuz",
+        initramfs: "$dir/initramfs",
+        disk: "$dir/disk.img",
+        net_socket: "$dir/net.sock",
+        console: "$dir/console.log",
+        folders: [("share$i", "$dir/slots/$i/.") for i in 0..bloovm.model.SLOTS],
+        told: "$dir/guest",
+        outward: (bloovm.identity.PORT, "$dir/agent.sock"),
+        sockets: [(1024, "$dir/exec.sock"), (1025, "$dir/shell.sock")],
+    }
+}

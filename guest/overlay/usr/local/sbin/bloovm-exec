@@ -1,0 +1,9 @@
+#!/bin/sh
+# One request per connection, from the Mac over vsock port 1024.
+# In: a shell command in base64, on one line. Out: its output, then \036 and the exit status.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+cd /root
+IFS= read -r line
+cmd=$(printf %s "$line" | base64 -d) || { printf '\036%d\n' 126; exit; }
+sh -c "$cmd" </dev/null 2>&1
+printf '\036%d\n' "$?"

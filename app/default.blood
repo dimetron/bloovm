@@ -1,0 +1,120 @@
+/// Makes a sandbox what `docker` and `kubectl` of this Mac use when nothing else is said: the current
+/// context of both. Only the person asks for it, as it changes files that other programs use too.
+namespace bloovm.default
+
+/// Arguments: use, refresh or forget; the name of the context; the folder of the sandbox.
+/// The files `docker.before` and `kube.before` in that folder say that a context was made, and hold
+/// the one before it.
+const SCRIPT: str = r#"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.docker/bin:$HOME/.orbstack/bin:/usr/bin:/bin"
+unset DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG KUBECONFIG
+verb=$1 name=$2 dir=$3 kube=$HOME/.kube/config
+[ ! -L "$kube" ] || kube=$(readlink -f "$kube")
+has() { command -v "$1" >/dev/null; }
+fail() { echo "$*" >&2; exit 1; }
+now() { kubectl --kubeconfig "$kube" config current-context 2>/dev/null; }
+
+# Adds this cluster, or its new port and keys, and makes $1 the current context. The first file wins.
+merge() {
+    mkdir -p "$HOME/.kube"
+    [ ! -e "$kube" ] || [ -e "$kube.before-bloovm" ] || cp -p "$kube" "$kube.before-bloovm"
+    new=$(mktemp "$kube.XXXXXX") || exit 1
+    if KUBECONFIG="$dir/kubeconfig.yaml:$kube" kubectl config view --flatten >"$new" && [ -s "$new" ] &&
+        if [ -n "$1" ]; then kubectl --kubeconfig "$new" config use-context "$1"; else kubectl --kubeconfig "$new" config unset current-context; fi >/dev/null
+    then mv "$new" "$kube"
+    else rm -f "$new"; fail "kubectl can't read $kube, so it is as it was."
+    fi
+}
+
+case $verb in
+use)
+    has docker || has kubectl || fail "Neither docker nor kubectl is on this Mac. Install them with: brew install docker kubernetes-cli"
+    if has docker; then
+        was=$(docker context show) || exit 1
+        [ "$was" = "$name" ] || echo "$was" >"$dir/docker.before"
+        verb=create; ! docker context inspect "$name" >/dev/null 2>&1 || verb=update
+        docker context $verb "$name" --description "bloovm sandbox" --docker "host=unix://$dir/docker.sock" >/dev/null &&
+            docker context use "$name" >/dev/null || exit 1
+    fi
+    if has kubectl && [ "$4" = k3s ]; then
+        was=$(now)
+        [ "$was" = "$name" ] || echo "$was" >"$dir/kube.before"
+        merge "$name"
+    fi ;;
+refresh) merge "$(now)" ;;
+forget)
+    if [ -e "$dir/docker.before" ] && has docker; then
+        if [ "$(docker context show)" = "$name" ]; then
+            docker context use "$(cat "$dir/docker.before")" >/dev/null 2>&1 || docker context use default >/dev/null
+        fi
+        docker context rm -f "$name" >/dev/null
+    fi
+    if [ -e "$dir/kube.before" ] && has kubectl; then
+        k() { kubectl --kubeconfig "$kube" config "$@" >/dev/null 2>&1; }
+        if [ "$(now)" = "$name" ]; then k use-context "$(cat "$dir/kube.before")" || k unset current-context; fi
+        k delete-context "$name"; k delete-cluster "$name"; k delete-user "$name"
+    fi ;;
+esac
+exit 0
+"#
+
+fn run(verb: str, name: str, more: str) needs { std.sys.Env, std.sys.Process } fails { bloovm.host.Problem } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", SCRIPT, "bloovm", verb.clone(), context(name), bloovm.host.dir_of(name), more.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail bloovm.host.from_io("Make default", e) }
+    if !(out.status is .Code(0)) {
+        fail bloovm.host.problem(out.stderr.trim())
+    }
+}
+
+/// The name that docker and kubectl know a sandbox by. It is the one in its kubeconfig too.
+pub fn context(name: str) -> str { "bloovm-$name" }
+
+pub fn use_it(name: str, has_k3s: bool) needs { std.sys.Env, std.sys.Process } fails { bloovm.host.Problem } {
+    run("use", name, if has_k3s { "k3s" } else { "" })?
+}
+
+/// A new start has a new port. Only for a sandbox that was made the default once; it isn't made so again.
+pub fn refresh(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloovm.host.Problem } {
+    if bloovm.host.exists("${bloovm.host.dir_of(name)}/kube.before") {
+        run("refresh", name, "")?
+    }
+}
+
+/// Before a sandbox is deleted: what was the default before it is so again.
+pub fn forget(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloovm.host.Problem } {
+    let dir = bloovm.host.dir_of(name)
+    if bloovm.host.exists("$dir/docker.before") || bloovm.host.exists("$dir/kube.before") {
+        run("forget", name, "")?
+    }
+}
+
+/// The current contexts of docker and kubectl, from their files, as this is asked each second.
+pub fn current() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let user = std.sys.Env.var("HOME") ?? ""
+    let docker = std.sys.Fs.read_text("$user/.docker/config.json") ?? ""
+    let kube = std.sys.Fs.read_text("$user/.kube/config") ?? ""
+    (docker_context(docker), kube_context(kube))
+}
+
+pub fn docker_context(json: str) -> str {
+    for line in json.split("\n") {
+        let t = line.trim()
+        if t.starts_with("\"currentContext\"") {
+            let parts = [p.clone() for p in t.split("\"")]
+            return if parts.len() > 3 { parts[3].clone() } else { "" }
+        }
+    }
+    ""
+}
+
+pub fn kube_context(yaml: str) -> str {
+    for line in yaml.split("\n") {
+        if line.starts_with("current-context: ") {
+            return line.replace("current-context: ", "").replace("\"", "").trim().clone()
+        }
+    }
+    ""
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+# bloovm-docker on|off: the choice is kept on the disk of the sandbox. Off, its containers stop, and those with a
+# restart policy come back with it. containerd goes on, as k3s uses it too.
+case "$1" in
+    on)  rc-update add docker default >/dev/null && rc-service docker start || exit 1
+         for _ in $(seq 100); do docker version >/dev/null 2>&1 && exit 0; sleep 0.2; done
+         echo "Docker does not answer. See /var/log/docker.log" >&2; exit 1 ;;
+    off) rc-update del docker default >/dev/null; rc-service docker stop ;;
+    *)   echo "usage: bloovm-docker on|off" >&2; exit 2 ;;
+esac

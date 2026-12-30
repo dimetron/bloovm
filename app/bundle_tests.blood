@@ -1,0 +1,13 @@
+namespace bloovm.bundle
+
+test "the app around a program" {
+    assert enclosing("/Applications/bloovm.app/Contents/MacOS/bloovm") == .Some("/Applications/bloovm.app")
+    assert enclosing("/x/build/bloovm") is .None
+    assert parent("/x/build/bloovm") == "/x/build"
+    assert parent("bloovm") == "."
+}
+
+test "the version in an Info.plist" {
+    assert version("<key>CFBundleShortVersionString</key><string>0.1.0</string><key>A</key><string>9</string>") == "0.1.0"
+    assert version("<key>A</key><string>9</string>") == "?"
+}

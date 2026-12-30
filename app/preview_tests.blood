@@ -1,0 +1,35 @@
+namespace bloovm.preview
+
+test "which files have a page" {
+    assert is_page("/a/README.md")
+    assert is_page("/a/x.HTML")
+    assert !is_page("/a/md")
+    assert !is_page("/a.md/x.txt")
+}
+
+test "where a link leads" {
+    assert target("/w/docs/a.md", "b.md#part") == "/w/docs/b.md"
+    assert target("/w/docs/a.md", "../img/x%20y.png") == "/w/img/x y.png"
+    assert target("/w/a.md", "/etc/x.md") == "/etc/x.md"
+    assert target("/w/a.md", "../../../..") == ""
+    assert target("/w/a.md", "https://x.org/a.md") == ""
+    assert target("/w/a.md", "//x.org/a.png") == ""
+    assert target("/w/a.md", "#part") == ""
+}
+
+test "a page with its files" {
+    let (html, files) = local("<p>src=\"no.png\"</p><img alt=\"\" src=\"i/a.png\"><a href='b.md#c'>b</a><link href=\"s.css\"><img src=\"../../../x.sh\"><img src=\"https://t.org/p.png\"><a href=\"#d\">", "/w/a.md")
+    assert html == "<p>src=\"no.png\"</p><img alt=\"\" src=\"f0.png\"><a href='bloovm:b.md#c'>b</a><link href=\"f1.css\"><img src=\"../../../x.sh\"><img src=\"https://t.org/p.png\"><a href=\"#d\">"
+    assert files.len() == 2
+    assert files[0].1 == "/w/i/a.png"
+    assert files[1].1 == "/w/s.css"
+}
+
+test "Markdown becomes a page" {
+    let p = page("---\nname: x\n---\n# Title\n\n- [x] done\n\n| a | b |\n|---|---|\n| 1 | 2 |\n", "/a.md")
+    assert p.contains("Title</h1>")
+    assert p.contains("<table>")
+    assert p.contains("name: x")
+    assert p.contains("checkbox")
+    assert page("<b>x</b>", "/a.html") == "<b>x</b>"
+}

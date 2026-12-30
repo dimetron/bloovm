@@ -1,0 +1,28 @@
+#!/bin/sh
+# Takes what the Mac gives in /run/bloovm: the scripts that fit its program, and the folders to mount.
+# It can run again at any time.
+for f in /run/bloovm/sbin/*; do
+    to=/usr/local/sbin/${f##*/}
+    cmp -s "$f" "$to" || { cp "$f" "$to.new" && chmod 755 "$to.new" && mv "$to.new" "$to"; }
+done
+cmp -s /run/bloovm/bloovm-setup /etc/init.d/bloovm-setup ||
+    { cp /run/bloovm/bloovm-setup /etc/bloovm-setup.new && chmod 755 /etc/bloovm-setup.new && mv /etc/bloovm-setup.new /etc/init.d/bloovm-setup; }
+# `host-gateway` in a Compose file means the Mac, not this machine.
+if ! grep -q host-gateway-ip /etc/docker/daemon.json; then
+    sed -i '1s/{/{\n  "host-gateway-ips": ["192.168.127.254"],/' /etc/docker/daemon.json
+    restart=1
+fi
+while IFS="$(printf '\t')" read -r tag path; do
+    mountpoint -q "$path" || { mkdir -p "$path" && mount -t virtiofs "$tag" "$path"; }
+done < /run/bloovm/mounts
+# SSH and git of the person, if the Mac gives them: these lines point to files that are there only then.
+grep -q /run/bloovm/you /etc/ssh/ssh_config 2>/dev/null || sed -i '1i Include /run/bloovm/you/ssh_config' /etc/ssh/ssh_config
+grep -q /run/bloovm/you /etc/gitconfig 2>/dev/null || printf '[include]\n\tpath = /run/bloovm/you/gitconfig\n' >> /etc/gitconfig
+grep -q bloovm-agent /etc/zsh/zshenv ||
+    printf '\n# The SSH agent of the Mac.\n[[ ! -e /run/bloovm/you/ssh_config ]] || export SSH_AUTH_SOCK=/run/bloovm-agent.sock\n' >> /etc/zsh/zshenv
+if [ ! -S /run/bloovm-agent.sock ]; then
+    modprobe vmw_vsock_virtio_transport
+    setsid socat UNIX-LISTEN:/run/bloovm-agent.sock,fork,mode=600 EXEC:/usr/local/sbin/bloovm-ssh-agent </dev/null >/dev/null 2>&1 &
+fi
+# Not while the system starts: Docker comes after this then.
+[ -z "$restart" ] || [ ! -S /run/docker.sock ] || rc-service docker restart

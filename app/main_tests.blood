@@ -1,0 +1,24 @@
+namespace bloovm
+
+fn refusal(args: Vec<str>) -> str {
+    try {
+        let _ = parse_create(args)?
+        ""
+    } catch { bloovm.host.Problem { text } => text }
+}
+
+test "the options of create" {
+    let c = parse_create(["create", "a", "--cpus", "2", "--memory", "1024", "--disk", "9"])?
+    assert c.name == "a"
+    assert c.cpus == 2
+    assert c.memory_mib == 1024
+    assert c.disk_gib == 9
+    assert parse_create(["create", "a"])? == bloovm.model.Config { name: "a" }
+}
+
+test "create refuses what it doesn't know" {
+    assert refusal(["create"]).contains("Which sandbox?")
+    assert refusal(["create", "a", "--cpus"]) == "--cpus needs a number."
+    assert refusal(["create", "a", "--cpus", "two"]) == "--cpus needs a number."
+    assert refusal(["create", "a", "--gpu", "1"]).contains("is not an option")
+}

@@ -1,0 +1,31 @@
+namespace bloovm.share
+
+fn why(path: str, real: str) -> str { refusal(path, real, "/Users/me", "/Users/me/.bloovm") ?? "" }
+
+test "what stays on the Mac" {
+    assert why("/Users/me/shop", "/Users/me/shop") == ""
+    assert why("/Volumes/disk/x", "/Volumes/disk/x") == ""
+    assert why("/Users/me", "/Users/me").contains("whole home")
+    assert why("/Users/ME", "/Users/me").contains("whole home")
+    assert why("/Users", "/Users").contains("Only folders")
+    assert why("/etc", "/private/etc").contains("Only folders")
+    assert why("/Users/me/.ssh", "/Users/me/.ssh").contains("hidden")
+    assert why("/Users/me/.SSH/x", "/Users/me/.SSH/x").contains("hidden")
+    assert why("/Users/me/library/Keychains", "/Users/me/library/Keychains").contains("hidden")
+    // A link does not get around it.
+    assert why("/Users/me/link", "/Users/me/.aws").contains("hidden")
+    assert why("/Users/me/link", "/private/etc").contains("Only folders")
+    assert why("/Users/me/a/../.ssh", "/Users/me/.ssh").contains("Only folders")
+    assert refusal("/Volumes/d/b/vms", "/Volumes/d/b/vms", "/Users/me", "/Volumes/d/b") is .Some(_)
+    assert refusal("/Volumes/d", "/Volumes/d", "/Users/me", "/Volumes/d/b") is .Some(_)
+}
+
+test "what a container needs" {
+    let (a, p) = wanted("{\"Labels\":{\"com.docker.compose.project.working_dir\":\"/Users/me/shop\"},\"HostConfig\":{\"Binds\":[\"/Users/me/shop:/w:rw\",\"/var/run/docker.sock:/s\",\"data:/d\"],\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/Volumes/x/y\"},{\"Type\":\"volume\",\"Source\":\"/Users/v\"}]}}")
+    assert a.len() == 2
+    assert a[0] == "/Users/me/shop"
+    assert a[1] == "/Volumes/x/y"
+    assert p == "/Users/me/shop"
+    let (c, _) = wanted("not json")
+    assert c.is_empty()
+}

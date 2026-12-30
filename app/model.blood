@@ -1,0 +1,550 @@
+/// What bloovm knows, without touching the Mac: settings, the lifecycle, and the texts that pass
+/// between the Mac and a guest. Everything here is pure, so the tests need no VM.
+namespace bloovm.model
+
+/// The settings of one sandbox, kept as `config.json` in its folder.
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub name: str
+    pub cpus: u64 = 4
+    pub memory_mib: u64 = 4096
+    pub disk_gib: u64 = 40
+    /// Folders of the Mac, each at the number of its place in the VM. "" is a free place.
+    pub shares: Vec<str> = []
+    /// May use the SSH agent and the git settings of the person.
+    pub identity: bool = false
+}
+
+/// How many folders of the Mac a sandbox can have. libkrun takes its devices only before the start.
+pub const SLOTS: u64 = 12
+
+pub const MAX_NAME: u64 = 24
+
+/// A name is also a folder, a host name and part of a socket path (104 bytes at most on macOS).
+pub fn name_problem(name: str) -> Option<str> {
+    if name.is_empty() {
+        return .Some("Enter a name.")
+    }
+    if name.len() > MAX_NAME {
+        return .Some("Use at most 24 characters.")
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        let digit = c >= '0' && c <= '9'
+        let dash = c == '-' && i > 0 && i + 1 < name.len()
+        if !letter && !digit && !dash {
+            return .Some("Use a-z, 0-9 and - inside the name.")
+        }
+    }
+    .None
+}
+
+/// The first problem of the settings, if any.
+pub fn config_problem(c: Config) -> Option<str> {
+    if name_problem(c.name) is .Some(p) {
+        return .Some(p.clone())
+    }
+    if c.cpus < 1 || c.cpus > 16 {
+        return .Some("Use 1 to 16 processors.")
+    }
+    if c.memory_mib < 1024 || c.memory_mib > 65536 {
+        return .Some("Use 1024 to 65536 MiB of memory.")
+    }
+    if c.disk_gib < 8 || c.disk_gib > 1024 {
+        return .Some("Use 8 to 1024 GiB of disk.")
+    }
+    .None
+}
+
+/// Where a sandbox is in its life. `Stopped` and `Failed` have no process.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Phase { Stopped, Booting, Ready, Stopping, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// Somebody asked for a start.
+    Start
+    /// The guest answered.
+    Answered
+    /// Somebody asked for a stop.
+    Stop
+    /// The VM process ended by itself with status 0: the guest switched itself off.
+    Ended
+    /// The VM or its network died.
+    Died
+}
+
+/// The only place that decides what follows what. `.None`: the event means nothing in this phase.
+pub fn next(p: Phase, e: Event) -> Option<Phase> {
+    match (p, e) {
+        (.Stopped, .Start) => .Some(.Booting)
+        (.Failed, .Start) => .Some(.Booting)
+        (.Booting, .Answered) => .Some(.Ready)
+        (.Booting, .Stop) => .Some(.Stopping)
+        (.Ready, .Stop) => .Some(.Stopping)
+        (.Booting, .Ended) => .Some(.Stopped)
+        (.Ready, .Ended) => .Some(.Stopped)
+        (.Stopping, .Ended) => .Some(.Stopped)
+        (.Stopping, .Died) => .Some(.Stopped)
+        (.Booting, .Died) => .Some(.Failed)
+        (.Ready, .Died) => .Some(.Failed)
+        _ => .None
+    }
+}
+
+pub fn Phase.is_live(p: Phase) -> bool { p is .Booting | .Ready | .Stopping }
+
+pub fn Phase.label(p: Phase) -> str {
+    match p {
+        .Stopped => "Stopped"
+        .Booting => "Starting"
+        .Ready => "Running"
+        .Stopping => "Stopping"
+        .Failed => "Failed"
+    }
+}
+
+/// What the supervisor writes to `state.json` when something changes.
+@derive(std.Json, Eq, Show)
+pub struct State {
+    pub phase: Phase = .Stopped
+    pub detail: str = ""
+    pub api_port: u64 = 0
+    pub boot_ms: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Service { Off, Starting, Ready }
+
+@derive(Eq, Show)
+pub struct Container { pub id: str, pub name: str, pub image: str, pub state: str, pub status: str }
+
+@derive(Eq, Show)
+pub struct Pod { pub namespace_name: str, pub name: str, pub ready: str, pub status: str }
+
+@derive(Eq, Show)
+pub struct Forward {
+    pub port: u64
+    pub open: bool
+    /// The program of the Mac that has the port, if it is known.
+    pub by: str = ""
+}
+
+/// macOS lets only root listen on these ports of 127.0.0.1.
+pub const FIRST_FREE_PORT: u64 = 1024
+
+/// Why a port of the sandbox is not on the Mac.
+pub fn Forward.reason(f: Forward) -> str {
+    if f.port < FIRST_FREE_PORT {
+        "macOS reserves port ${f.port}"
+    } else if f.by.is_empty() {
+        "port ${f.port} is taken"
+    } else {
+        "${f.by} has port ${f.port}"
+    }
+}
+
+/// The command in the output of `lsof -Fc`.
+pub fn holder(lsof: str) -> str {
+    for line in lsof.lines() {
+        if line.starts_with("c") {
+            return line[1..].clone()
+        }
+    }
+    ""
+}
+
+/// One port of a service of Kubernetes.
+@derive(Eq, Show)
+pub struct KubeService {
+    /// Namespace and name, such as `shop/web`.
+    pub name: str
+    pub kind: str
+    pub port: u64
+    pub port_name: str
+    /// The port of the Mac that leads to it, or 0.
+    pub local: u64
+}
+
+/// Those that belong to Kubernetes itself are only in the way.
+pub fn KubeService.is_own(s: KubeService) -> bool { !s.name.starts_with("kube-system/") && s.name != "default/kubernetes" }
+
+pub fn KubeService.space(s: KubeService) -> str { bloovm.share.before(s.name, "/") }
+
+pub fn KubeService.short(s: KubeService) -> str {
+    let n = s.space().len()
+    if n < s.name.len() { s.name[n + 1..].clone() } else { s.name.clone() }
+}
+
+/// k3s itself answers for a LoadBalancer.
+pub fn KubeService.is_reachable(s: KubeService) -> bool { s.local > 0 || s.kind == "LoadBalancer" }
+
+/// A free port of the Mac for a service: its own, or 8080 for 80 and 8443 for 443.
+pub fn local_port(port: u64, is_free: (u64) -> bool) -> u64 {
+    let from = if port < 1024 { port + 8000 } else { port }
+    for p in from..std.num.min(from + 100, 65536) {
+        if is_free(p) {
+            return p
+        }
+    }
+    0
+}
+
+/// A service with all its ports.
+pub struct ServiceGroup { pub name: str, pub ports: Vec<KubeService> }
+
+/// `:5432 postgres`, or `5 ports`: the buttons beside it have the numbers.
+pub fn ServiceGroup.about(g: ServiceGroup) -> str {
+    if g.ports.len() > 1 {
+        return "service, ${g.ports.len()} ports"
+    }
+    let out = "service"
+    for p in g.ports {
+        out.push(" :${p.port}")
+        if !p.port_name.is_empty() {
+            out.push(" ${p.port_name}")
+        }
+    }
+    out
+}
+
+pub struct Space { pub name: str, pub pods: Vec<Pod>, pub services: Vec<ServiceGroup> }
+
+pub fn Space.ill(s: Space) -> u64 { s.pods.filter(|p| !p.is_well()).len() }
+
+/// `8 pods, 2 services`
+pub fn Space.summary(s: Space) -> str {
+    let pods = "${s.pods.len()} ${if s.pods.len() == 1 { "pod" } else { "pods" }}"
+    if s.services.is_empty() {
+        return pods
+    }
+    let services = "${s.services.len()} ${if s.services.len() == 1 { "service" } else { "services" }}"
+    if s.pods.is_empty() { services } else { "$pods, $services" }
+}
+
+fn place_of(mut all: Vec<Space>, name: str) -> u64 {
+    for i in 0..all.len() {
+        if all[i].name == name {
+            return i
+        }
+    }
+    all.push(Space { name: name.clone(), pods: [], services: [] })
+    all.len() - 1
+}
+
+/// Pods and services by namespace. `find` is a part of `namespace/name`; an empty one finds all.
+pub fn spaces(f: Facts, find: str) -> Vec<Space> {
+    let all: Vec<Space> = []
+    let wish = find.trim().lower()
+    for p in f.pods {
+        if "${p.namespace_name}/${p.name}".lower().contains(wish) {
+            let i = place_of(mut all, p.namespace_name)
+            all[i].pods.push(p.clone())
+        }
+    }
+    for s in f.services {
+        if s.is_own() && s.name.lower().contains(wish) {
+            let i = place_of(mut all, s.space())
+            let n = all[i].services.len()
+            // The ports of a service come one after the other.
+            if n > 0 && all[i].services[n - 1].name == s.short() {
+                all[i].services[n - 1].ports.push(s.clone())
+            } else {
+                all[i].services.push(ServiceGroup { name: s.short(), ports: [s.clone()] })
+            }
+        }
+    }
+    all
+}
+
+/// `shop/web:80`, or `web` in the namespace `default` and with the only port it has.
+pub fn find_service(all: Vec<KubeService>, wish: str) -> Option<KubeService> {
+    let name = bloovm.share.before(wish, ":")
+    let port = if name.len() < wish.len() { wish[name.len() + 1..].clone() } else { "" }
+    if !name.contains("/") {
+        name = "default/$name"
+    }
+    for s in all {
+        if s.name == name && (port.is_empty() || port == "${s.port}" || port == s.port_name) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// One answer of the guest's `bloovm-status`, with the forwards that the supervisor adds.
+@derive(Eq, Show)
+pub struct Facts {
+    pub mem_used: u64 = 0
+    pub mem_total: u64 = 0
+    pub load: str = ""
+    pub uptime: u64 = 0
+    pub disk_used: u64 = 0
+    pub disk_total: u64 = 0
+    pub docker: Service = .Off
+    pub k3s: Service = .Off
+    pub containers: Vec<Container> = []
+    pub pods: Vec<Pod> = []
+    /// False with a supervisor from before the update, until the sandbox starts again.
+    pub has_requests: bool = false
+    /// What all pods request: thousandths of a processor, and MiB.
+    pub cpu_requested: u64 = 0
+    pub mem_requested: u64 = 0
+    /// Storage inside containers, and volume claims.
+    pub disk_requested: u64 = 0
+    /// Ports that containers and services publish in the guest.
+    pub ports: Vec<u64> = []
+    /// Who each of them belongs to: a container, a service or a program.
+    pub owners: Vec<str> = []
+    pub services: Vec<KubeService> = []
+    /// What became of them on the Mac.
+    pub forwards: Vec<Forward> = []
+}
+
+fn field(parts: Vec<str>, i: u64) -> str {
+    if parts.get_view(i) is .Some(s) { s.to_owned() } else { "" }
+}
+
+fn number(parts: Vec<str>, i: u64) -> u64 { std.num.parse_u64(field(parts, i)) ?? 0 }
+
+fn service_of(word: str) -> Service {
+    if word == "ready" { .Ready } else if word == "off" { .Off } else { .Starting }
+}
+
+/// Reads the lines of `bloovm-status`. Unknown lines are skipped: the guest may be newer.
+pub fn parse_facts(text: str) -> Facts {
+    let f = Facts {}
+    for line in text.lines() {
+        let p = line.split("\t")
+        let kind = field(p, 0)
+        if kind == "mem" {
+            f.mem_used = number(p, 1)
+            f.mem_total = number(p, 2)
+        } else if kind == "load" {
+            f.load = field(p, 1)
+        } else if kind == "uptime" {
+            f.uptime = number(p, 1)
+        } else if kind == "disk" {
+            f.disk_used = number(p, 1)
+            f.disk_total = number(p, 2)
+        } else if kind == "docker" {
+            f.docker = service_of(field(p, 1))
+        } else if kind == "k3s" {
+            f.k3s = service_of(field(p, 1))
+        } else if kind == "container" {
+            f.containers.push(Container { id: field(p, 1), name: field(p, 2), image: field(p, 3), state: field(p, 4), status: field(p, 5) })
+        } else if kind == "pod" {
+            f.pods.push(Pod { namespace_name: field(p, 1), name: field(p, 2), ready: field(p, 3), status: field(p, 4) })
+        } else if kind == "request" {
+            f.has_requests = true
+            f.cpu_requested = cpu_milli(field(p, 1))
+            f.mem_requested = memory_mib(field(p, 2))
+            f.disk_requested += memory_mib(field(p, 3))
+        } else if kind == "claim" {
+            f.disk_requested += memory_mib(field(p, 1))
+        } else if kind == "port" {
+            let n = number(p, 1)
+            if n > 0 && n < 65536 && !f.ports.contains(n) {
+                f.ports.push(n)
+                f.owners.push(field(p, 2))
+            }
+        } else if kind == "service" {
+            let port_name = field(p, 5)
+            f.services.push(KubeService {
+                name: "${field(p, 1)}/${field(p, 2)}",
+                kind: field(p, 3),
+                port: number(p, 4),
+                port_name: if port_name == "-" { "" } else { port_name },
+                local: number(p, 6),
+            })
+        } else if kind == "forward" {
+            f.forwards.push(Forward { port: number(p, 1), open: field(p, 2) == "open", by: field(p, 3) })
+        }
+    }
+    f
+}
+
+pub fn Facts.owner(f: Facts, port: u64) -> str {
+    for i in 0..f.ports.len() {
+        if f.ports[i] == port {
+            return f.owners.get(i) ?? ""
+        }
+    }
+    ""
+}
+
+/// `text` as one word for the guest's shell.
+pub fn quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The words of a command, each kept as it was, in one line for `sh -c`.
+pub fn command_line(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(quote(words[i]))
+    }
+    out
+}
+
+/// The guest ends its output with byte 0x1e, the exit status and a newline. That byte can also be
+/// part of the output, so only the very end counts.
+pub const MARK: u8 = 30
+
+/// How many of the bytes received so far surely belong to the output and can be shown.
+pub fn showable(bytes: [u8]) -> u64 {
+    // The end is at most 5 bytes long: the mark, three digits, a newline.
+    let n = bytes.len()
+    let from = if n > 5 { n - 5 } else { 0 }
+    for i in from..n {
+        if bytes[i] == MARK {
+            return i
+        }
+    }
+    n
+}
+
+/// The exit status from the bytes that `showable` held back. `.None`: the connection broke.
+pub fn exit_status(tail: [u8]) -> Option<u8> {
+    let n = tail.len()
+    if n < 3 || tail[0] != MARK || tail[n - 1] != '\n' {
+        return .None
+    }
+    let status: u64 = 0
+    for i in 1..(n - 1) {
+        let c = tail[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        status = status * 10 + (c - '0').to_u64()
+    }
+    if status > 255 { .None } else { .Some(status.to_u8()) }
+}
+
+/// The guest's kubeconfig for use on the Mac: its port there, and names that can be merged with others.
+pub fn kubeconfig(guest: str, name: str, port: u64) -> str {
+    let own = "bloovm-$name"
+    guest
+        .replace("https://127.0.0.1:6443", "https://127.0.0.1:$port")
+        .replace("https://192.168.127.2:6443", "https://127.0.0.1:$port")
+        .replace(": default\n", ": $own\n")
+}
+
+pub fn mib_text(mib: u64) -> str {
+    if mib < 1024 {
+        return "$mib MB"
+    }
+    let tenths = mib * 10 / 1024
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// `4.2 of 15.5 GB`: the unit only once if it is the same.
+pub fn part_text(used: u64, total: u64) -> str {
+    let (a, b) = (mib_text(used), mib_text(total))
+    if used >= 1024 && total >= 1024 { "${bloovm.share.before(a, " ")} of $b" } else { "$a of $b" }
+}
+
+/// `web:2.4` of `ghcr.io/example/web:2.4`, and no digest.
+pub fn short_image(image: str) -> str {
+    let name = bloovm.share.before(image, "@")
+    let last = ""
+    for part in name.split("/") {
+        last = part.clone()
+    }
+    last
+}
+
+pub fn uptime_text(seconds: u64) -> str {
+    if seconds < 60 {
+        "$seconds s"
+    } else if seconds < 3600 {
+        "${seconds / 60} min"
+    } else if seconds < 86400 {
+        "${seconds / 3600} h ${seconds % 3600 / 60} min"
+    } else {
+        "${seconds / 86400} d ${seconds % 86400 / 3600} h"
+    }
+}
+
+/// Asks the guest for all facts. The last part is here and not in `bloovm-status`, so that
+/// sandboxes made from an older image answer it too.
+pub const LOOK: str = "bloovm-status; [ ! -e /etc/runlevels/default/k3s ] || {
+kubectl get pvc -A -o jsonpath='{range .items[*]}claim{\"\\t\"}{.spec.resources.requests.storage}{\"\\n\"}{end}' 2>/dev/null
+kubectl describe node 2>/dev/null | awk '/^Allocated/{a=1} a&&$1==\"cpu\"{c=$2} a&&$1==\"memory\"{m=$2} a&&$1==\"ephemeral-storage\"{d=$2} END{if(c!=\"\")printf \"request\\t%s\\t%s\\t%s\\n\",c,m,d}'
+}"
+
+/// Thousandths of a processor, of an amount like `250m`, `2` or `1.5`.
+pub fn cpu_milli(q: str) -> u64 {
+    if q.ends_with("m") {
+        return std.num.parse_u64(q.replace("m", "")) ?? 0
+    }
+    let n = std.num.parse_f64(q) ?? 0.0
+    if n > 0.0 && n < 1000000.0 { (n * 1000.0 + 0.5).to_u64() } else { 0 }
+}
+
+/// MiB, of an amount like `70Mi`, `2Gi`, `500M` or plain bytes.
+pub fn memory_mib(q: str) -> u64 {
+    let units: [(str, f64)] = [
+        ("Ki", 1024.0), ("Mi", 1048576.0), ("Gi", 1073741824.0), ("Ti", 1099511627776.0)
+        ("k", 1000.0), ("M", 1000000.0), ("G", 1000000000.0), ("T", 1000000000000.0), ("m", 0.001)
+    ]
+    let bytes: f64 = 0.0
+    let has_unit = false
+    for u in units {
+        if !has_unit && q.ends_with(u.0) {
+            has_unit = true
+            bytes = (std.num.parse_f64(q.replace(u.0, "")) ?? 0.0) * u.1
+        }
+    }
+    if !has_unit {
+        bytes = std.num.parse_f64(q) ?? 0.0
+    }
+    if bytes > 0.0 && bytes < 1.0e15 { (bytes / 1048576.0 + 0.5).to_u64() } else { 0 }
+}
+
+/// Processors, as people write them: `0.1`, `2`, `1.25`.
+pub fn cpu_text(milli: u64) -> str {
+    let whole = milli / 1000
+    let rest = milli % 1000
+    if rest == 0 {
+        return "$whole"
+    }
+    let digits = "${1000 + rest}"
+    let end: u64 = 4
+    while digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    "$whole.${digits[1..end]}"
+}
+
+pub fn Pod.is_done(p: Pod) -> bool { p.status == "Completed" || p.status == "Succeeded" }
+
+/// Nothing to look after.
+/// One that ended without an error is well too.
+pub fn Container.is_well(c: Container) -> bool {
+    if c.state == "running" { !c.status.contains("unhealthy") } else { c.state == "created" || c.state == "paused" || c.status.starts_with("Exited (0)") }
+}
+
+pub fn Pod.is_well(p: Pod) -> bool { p.status == "Running" || p.is_done() }
+
+/// Finds the terminal in the guest that began `mark` columns wide, gives it its real size and
+/// prints its path. The guest needs no part in this, so it works with every image.
+pub fn claim_tty(rows: u64, mark: u64, cols: u64) -> str {
+    "for i in $$(seq 40); do for t in /dev/pts/[0-9]*; do [ \"$$(stty -F $$t size 2>/dev/null)\" = \"$rows $mark\" ] && stty -F $$t rows $rows cols $cols && echo $$t && exit; done; sleep 0.05; done; exit 1"
+}
+
+pub fn resize_tty(tty: str, rows: u64, cols: u64) -> str { "stty -F ${quote(tty)} rows $rows cols $cols" }
+
+/// How many bytes at the start of `output` are only the echo of `line`, with its line end.
+pub fn echo_length(output: [u8], line: str) -> u64 {
+    if !std.text.from_utf8_lossy(output).starts_with(line) {
+        return 0
+    }
+    let n = line.len()
+    while n < output.len() && (output[n] == '\r' || output[n] == '\n') {
+        n += 1
+    }
+    n
+}

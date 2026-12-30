@@ -1,0 +1,6 @@
+version = 3
+
+# One containerd, and one store of images, for Docker and k3s.
+[plugins.'io.containerd.cri.v1.runtime'.cni]
+  bin_dirs = ['/usr/libexec/cni']
+  conf_dir = '/var/lib/rancher/k3s/agent/etc/cni/net.d'

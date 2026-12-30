@@ -1,0 +1,106 @@
+version: "3"
+
+vars:
+  BLOOD:
+    sh: command -v blood || echo "$HOME/.blood/bin/blood"
+  GVPROXY_VERSION: v0.9.1
+
+tasks:
+  default:
+    desc: Build the program into build/
+    cmds:
+      - task: build
+
+  setup:
+    desc: Install libkrun and its kernel library (Homebrew)
+    status:
+      - test -e /opt/homebrew/opt/libkrun@1/lib/libkrun.1.dylib
+      - test -e /opt/homebrew/opt/libkrunfw@5/lib/libkrunfw.5.dylib
+    cmds:
+      - brew install libkrun@1 libkrunfw@5
+
+  gvproxy:
+    desc: Build the user-mode network helper
+    generates: [build/gvproxy]
+    status:
+      - test -x build/gvproxy
+    cmds:
+      - mkdir -p build
+      - GOBIN="{{.ROOT_DIR}}/build" go install -trimpath -ldflags='-s -w' github.com/containers/gvisor-tap-vsock/cmd/gvproxy@{{.GVPROXY_VERSION}}
+
+  build:
+    desc: Build bloovm, signed for the hypervisor
+    deps: [setup, gvproxy]
+    sources: [app/*.blood, app/*.m, app/package.lock, guest/**/*, pack/entitlements.plist]
+    generates: [build/bloovm]
+    cmds:
+      - cd app && "{{.BLOOD}}" build bloovm.main -o ../build/bloovm
+      - codesign --force --sign - --entitlements pack/entitlements.plist build/bloovm
+      - rm -rf build/guest && cp -R guest build/guest
+
+  test:
+    desc: Type check, unit tests, and the command line and window without a VM
+    deps: [build]
+    cmds:
+      - cd app && "{{.BLOOD}}" check
+      - cd app && "{{.BLOOD}}" test
+      - test/cli.sh
+
+  live:
+    desc: Boot real sandboxes in a folder of their own, and test Docker, k3s, ports, the window and the app
+    deps: [app]
+    cmds:
+      - test/live.sh
+
+  watch:
+    desc: Follow the progress of running tests, in a second terminal
+    interactive: true
+    cmds:
+      - test/watch.sh
+
+  coverage:
+    desc: Run test/cli.sh and test/live.sh with a program that counts what it executes
+    env:
+      COVERAGE_MIN: "95" # percent of the functions
+    cmds:
+      - test/coverage.sh
+
+  icon:
+    desc: Draw the app icon, art/bloovm.icns (needs librsvg)
+    sources: [art/icon.py]
+    generates: [art/bloovm.icns]
+    cmds:
+      - python3 art/icon.py >art/icon.svg
+      - rm -rf build/bloovm.iconset && mkdir -p build/bloovm.iconset
+      - for: [16, 32, 128, 256, 512]
+        cmd: |
+          rsvg-convert -w {{.ITEM}} art/icon.svg -o build/bloovm.iconset/icon_{{.ITEM}}x{{.ITEM}}.png
+          rsvg-convert -w $(({{.ITEM}} * 2)) art/icon.svg -o build/bloovm.iconset/icon_{{.ITEM}}x{{.ITEM}}@2x.png
+      - iconutil -c icns build/bloovm.iconset -o art/bloovm.icns
+
+  app:
+    desc: Pack build/bloovm.app, or the bundle that APP names
+    deps: [build]
+    vars:
+      APP: '{{.APP | default "build/bloovm.app"}}'
+    cmds:
+      - 'rm -rf "{{.APP}}"'
+      - 'mkdir -p "{{.APP}}/Contents/MacOS" "{{.APP}}/Contents/Resources"'
+      - 'cp pack/Info.plist "{{.APP}}/Contents/Info.plist"'
+      - 'cp art/bloovm.icns "{{.APP}}/Contents/Resources/bloovm.icns"'
+      - 'cp build/gvproxy "{{.APP}}/Contents/MacOS/"'
+      - 'cp build/bloovm "{{.APP}}/Contents/MacOS/"'
+      - 'cp -R guest "{{.APP}}/Contents/Resources/guest"'
+      - 'pack/pack-libs.sh "{{.APP}}"'
+      - 'codesign --force --sign - "{{.APP}}/Contents/MacOS/gvproxy"'
+      - 'codesign --force --sign - --entitlements pack/entitlements.plist "{{.APP}}"'
+
+  dmg:
+    desc: Pack build/bloovm.dmg, to drag the app into Applications
+    deps: [app]
+    cmds:
+      - rm -rf build/dmg build/bloovm.dmg && mkdir -p build/dmg
+      - cp -Rc build/bloovm.app build/dmg/ && ln -s /Applications build/dmg/Applications
+      - hdiutil create -volname bloovm -srcfolder build/dmg -fs APFS -format ULFO -ov build/bloovm.dmg
+      - rm -rf build/dmg
+      - hdiutil verify -quiet build/bloovm.dmg

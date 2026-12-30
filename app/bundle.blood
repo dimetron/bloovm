@@ -1,0 +1,222 @@
+/// `bloovm app ...`: manages bloovm.app itself, not the sandboxes.
+namespace bloovm.bundle
+
+const ID: str = "dev.bloovm.app"
+const NAME: str = "bloovm.app"
+const INSIDE: str = "/Contents/MacOS/"
+
+fn lock_path() -> str needs { std.sys.Env } { "${bloovm.host.home()}/window.lock" }
+
+fn pid_path() -> str needs { std.sys.Env } { "${bloovm.host.home()}/window.pid" }
+
+/// Claims the one window of this state folder. The window holds it until it ends, however that happens.
+pub fn claim_window() -> std.sys.Fs.Lock needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    try {
+        std.sys.Fs.make_dir_all(bloovm.host.home())?
+    } catch {
+        e => fail bloovm.host.from_io("Window", e)
+    }
+    let lock = bloovm.host.own(lock_path()) catch { _ => fail bloovm.host.problem("The window is open already.") }
+    std.sys.write_text(pid_path(), "${std.sys.Process.pid()}") catch {
+        e => {
+            std.sys.Fs.Lock.release(move lock)
+            fail bloovm.host.from_io("Window", e)
+        }
+    }
+    lock
+}
+
+pub fn is_open() -> bool needs { std.sys.Env, std.sys.Fs } { bloovm.host.is_locked(lock_path()) }
+
+/// There while the app is in the menu bar only.
+fn hidden_path() -> str needs { std.sys.Env } { "${bloovm.host.home()}/window.hidden" }
+
+/// How another process asks for the window.
+fn ask_path() -> str needs { std.sys.Env } { "${bloovm.host.home()}/window.ask" }
+
+pub fn tell_shown(is_shown: bool) needs { std.sys.Env, std.sys.Fs } {
+    if is_shown {
+        bloovm.host.remove_quiet(hidden_path())
+    } else {
+        std.sys.write_text(hidden_path(), "") catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+pub fn is_hidden() -> bool needs { std.sys.Env, std.sys.Fs } { is_open() && bloovm.host.exists(hidden_path()) }
+
+/// What another process asked for since the last call: "open", "hide" or nothing.
+pub fn asked() -> str needs { std.sys.Env, std.sys.Fs } {
+    let word = std.sys.Fs.read_text(ask_path()) catch { _ => return "" }
+    bloovm.host.remove_quiet(ask_path())
+    word
+}
+
+/// Brings the window back from the menu bar.
+pub fn show() needs { bloovm.host.Mac } fails { bloovm.host.Problem } { ask("open", false)? }
+
+/// Leaves only the icon in the menu bar.
+pub fn hide() needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    if !is_open() {
+        fail bloovm.host.problem("The window is not open. Open it with: bloovm app open")
+    }
+    ask("hide", true)?
+}
+
+fn ask(word: str, hidden: bool) needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    // Written beside it and renamed, so that the window never reads half a word.
+    let draft = "${ask_path()}.new"
+    try {
+        std.sys.write_text(draft, word)?
+        std.sys.Fs.rename(draft, ask_path())?
+    } catch { e => fail bloovm.host.from_io("Window", e) }
+    if !bloovm.host.wait_for(10, { => is_hidden() == hidden }) {
+        fail bloovm.host.problem("The window does not answer.")
+    }
+}
+
+/// The .app that has this program inside.
+pub fn enclosing(program: str) -> Option<str> {
+    let end = "$NAME$INSIDE"
+    let at = program.find(end) catch { _ => return .None }
+    .Some(program[..at + NAME.len()].clone())
+}
+
+/// The folder part of a path.
+pub fn parent(path: str) -> str {
+    let at = path.rfind("/") catch { _ => return "." }
+    path[..at].clone()
+}
+
+/// The .app this program belongs to: around it, or beside it as `task app` leaves it.
+fn source() -> str needs { std.sys.Process, std.sys.Fs } fails { bloovm.host.Problem } {
+    let me = std.sys.Process.self_path() catch { e => fail bloovm.host.from_io("App", e) }
+    let path = enclosing(me) ?? "${parent(me)}/$NAME"
+    if !is_ours(path) {
+        fail bloovm.host.Problem { text: "There is no $path. Pack it with: task app" }
+    }
+    path
+}
+
+/// Whether bloovm.app is there. Something else with this name is never replaced or deleted.
+fn is_ours(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("$path/Contents/Info.plist") ?? "").contains("<string>$ID</string>")
+}
+
+pub fn version(plist: str) -> str {
+    let key = "<key>CFBundleShortVersionString</key>"
+    let at = plist.find(key) catch { _ => return "?" }
+    let rest = plist[at + key.len()..]
+    let from = rest.find("<string>") catch { _ => return "?" }
+    let value = rest[from + 8..]
+    let to = value.find("</string>") catch { _ => return "?" }
+    value[..to].clone()
+}
+
+/// Everything about the app, one line each.
+pub fn status(folder: str, say: (str) -> ()) needs { bloovm.host.Mac } {
+    for (what, path) in [("this app", source() catch { _ => "" }), ("installed", "$folder/$NAME")] {
+        if is_ours(path) {
+            say("$what: $path, version ${version(std.sys.Fs.read_text("$path/Contents/Info.plist") ?? "")}")
+        } else {
+            say("$what: no")
+        }
+    }
+    say("window: ${if is_hidden() { "in the menu bar" } else if is_open() { "open" } else { "closed" }}")
+    say("image: ${if bloovm.host.has_image() { "ready" } else { "missing" }}")
+    say("sandboxes: ${bloovm.host.names().len()}, running: ${running()}")
+    say("data: ${bloovm.host.home()}")
+}
+
+fn running() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let n: u64 = 0
+    for name in bloovm.host.names() {
+        if bloovm.host.is_supervised(name) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Opens the window of the app and returns once it is there.
+pub fn open() needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    if is_hidden() {
+        show()?
+        return
+    }
+    if is_open() {
+        fail bloovm.host.problem("The window is open already.")
+    }
+    // Started directly and not by `open`, so that it keeps BLOOVM_HOME.
+    let log = "${bloovm.host.home()}/window.log"
+    std.sys.Fs.make_dir_all(bloovm.host.home()) catch { e => fail bloovm.host.from_io("App", e) }
+    bloovm.host.spawn_detached("${source()?}${INSIDE}bloovm", [], log)?
+    if !bloovm.host.wait_for(10, { => is_open() }) {
+        fail bloovm.host.Problem { text: "The window did not open. See $log" }
+    }
+}
+
+/// Closes the window. Sandboxes are processes of their own and go on.
+pub fn quit() needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    if !is_open() {
+        fail bloovm.host.problem("The window is not open.")
+    }
+    let pid = std.num.parse_u64((std.sys.Fs.read_text(pid_path()) ?? "").trim()) ?? 0
+    if pid <= 1 {
+        fail bloovm.host.problem("The process of the window is unknown.")
+    }
+    std.sys.Process.kill(pid, 15) catch { std.os.Errno { .. } => fail bloovm.host.problem("The window could not be closed.") }
+    if !bloovm.host.wait_for(10, { => !is_open() }) {
+        fail bloovm.host.problem("The window does not close.")
+    }
+}
+
+/// Copies the app into `folder`, over an older one.
+pub fn install(folder: str) -> str needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    let from = source()?
+    let to = "$folder/$NAME"
+    if from == to {
+        fail bloovm.host.Problem { text: "This is the installed app: $to" }
+    }
+    if bloovm.host.exists(to) && !is_ours(to) {
+        fail bloovm.host.Problem { text: "$to is something else, so it stays." }
+    }
+    if !bloovm.host.exists(folder) {
+        fail bloovm.host.Problem { text: "There is no folder $folder." }
+    }
+    // Complete and checked before the old one goes.
+    let next = "$folder/.$NAME.${std.sys.Process.pid()}"
+    try {
+        bloovm.host.tool("/usr/bin/ditto", [from, next.clone()])?
+        bloovm.host.tool("/usr/bin/codesign", ["--verify", "--deep", next.clone()])?
+        if bloovm.host.exists(to) {
+            delete(to)?
+        }
+        std.sys.Fs.rename(next, to) catch { e => fail bloovm.host.from_io("Install", e) }
+    } catch {
+        bloovm.host.Problem { text } => {
+            bloovm.host.remove_quiet(next)
+            fail bloovm.host.Problem { text }
+        }
+    }
+    to
+}
+
+/// Deletes the installed app. The sandboxes and the image stay.
+pub fn uninstall(folder: str) -> str needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    let path = "$folder/$NAME"
+    if !is_ours(path) {
+        fail bloovm.host.Problem { text: "bloovm is not installed in $folder." }
+    }
+    if is_open() {
+        fail bloovm.host.problem("The window is open. Close it with: bloovm app quit")
+    }
+    if running() > 0 {
+        fail bloovm.host.problem("A sandbox is running. Stop it first, see: bloovm list")
+    }
+    delete(path)?
+    path
+}
+
+fn delete(path: str) needs { std.sys.Fs } fails { bloovm.host.Problem } {
+    std.sys.Fs.remove_tree(path) catch { e => fail bloovm.host.from_io("App", e) }
+}

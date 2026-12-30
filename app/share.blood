@@ -1,0 +1,253 @@
+/// Folders of the Mac that a sandbox can use, under the same path as on the Mac. They are added while it
+/// runs: the VM has some empty places (`SLOTS`), each a link in `slots/` that is turned to the folder
+/// before the guest mounts it.
+namespace bloovm.share
+
+pub fn within(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
+
+/// `text` up to `mark`, or all of it.
+pub fn before(text: str, mark: str) -> str {
+    let at = text.find(mark) catch { _ => return text.clone() }
+    text[..at].clone()
+}
+
+/// Without a slash at the end.
+pub fn plain(path: str) -> str { if path.len() > 1 && path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() } }
+
+/// Whether a path that a container asks for means the Mac. Others, such as /var/run/docker.sock and /tmp,
+/// are those of the sandbox.
+pub fn on_mac(path: str) -> bool { within(path, "/Users") || within(path, "/Volumes") }
+
+/// Why a folder must stay on the Mac, if it must. `real` is `path` without links. The home folder as a whole,
+/// its Library and its hidden folders hold passwords and keys.
+pub fn refusal(path: str, real: str, home: str, state: str) -> Option<str> {
+    let own = std.text.lower(home)
+    for p in [path.clone(), real.clone()] {
+        // The disk of a Mac tells no difference between upper and lower case.
+        let q = std.text.lower(p)
+        if !on_mac(p) || [x.clone() for x in p.split("/")].len() < 3 || p.split("/").any(|x| x == ".." || x == ".") || p.contains("\n") || p.contains("\t") {
+            return .Some("Only folders in /Users and /Volumes can be shared, not $p.")
+        }
+        if within(own, q) {
+            return .Some("$p has your whole home folder in it, with its passwords and keys. Share a folder inside it.")
+        }
+        if within(q, own) {
+            let inside = q[own.len() + 1..].clone()
+            let first = before(inside, "/")
+            if first == "library" || first.starts_with(".") {
+                return .Some("$p stays on the Mac: hidden folders and the Library can hold passwords and keys.")
+            }
+        }
+        if within(std.text.lower(state), q) || within(q, std.text.lower(state)) {
+            return .Some("$p stays on the Mac: bloovm keeps its own files there.")
+        }
+    }
+    .None
+}
+
+/// What a container needs from the Mac, and the folder of its Compose project, from the JSON of the request
+/// for it.
+pub fn wanted(json: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let project = ""
+    try {
+        let v = std.json.Value.parse(json)?
+        try {
+            project = v.get("Labels")?.get("com.docker.compose.project.working_dir")?.as_str() ?? ""
+        } catch { _ => {} }
+        let host = v.get("HostConfig")?
+        try {
+            let binds = host.get("Binds")?
+            for i in 0..binds.len() {
+                let whole = binds.at(i)?.as_str() ?? ""
+                let from = before(whole, ":")
+                if on_mac(from) && !out.contains(from) {
+                    out.push(from.clone())
+                }
+            }
+        } catch { _ => {} }
+        try {
+            let mounts = host.get("Mounts")?
+            for i in 0..mounts.len() {
+                let m = mounts.at(i)?
+                let from = m.get("Source")?.as_str() ?? ""
+                if (m.get("Type")?.as_str() ?? "") == "bind" && on_mac(from) && !out.contains(from) {
+                    out.push(from.clone())
+                }
+            }
+        } catch { _ => {} }
+    } catch { _ => {} }
+    (move out, project)
+}
+
+fn real_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? "" }
+
+fn refused(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let real = real_of(path)
+    if real.is_empty() || !is_folder(real) {
+        return .Some("$path is not a folder of this Mac.")
+    }
+    refusal(path, real, real_of(std.sys.Env.var("HOME") ?? "/"), real_of(bloovm.host.home()))
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Points the places at their folders and lists them for the guest. Before the start.
+pub fn prepare(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloovm.host.Problem } {
+    let dir = bloovm.host.dir_of(name)
+    let from = "${bloovm.image.guest_dir()?}/overlay"
+    try {
+        for d in ["slots", "none", "guest/sbin"] {
+            std.sys.Fs.make_dir_all("$dir/$d")?
+        }
+        // The disk can be older than this program, so it gets the scripts of today.
+        for f in std.sys.Fs.list("$from/usr/local/sbin")? {
+            std.sys.Fs.write_atomic("$dir/guest/sbin/${f.name}", std.sys.Fs.read_text("$from/usr/local/sbin/${f.name}")?)?
+        }
+        std.sys.Fs.write_atomic("$dir/guest/bloovm-setup", std.sys.Fs.read_text("$from/etc/init.d/bloovm-setup")?)?
+    } catch {
+        std.sys.IoError { kind, path } => fail bloovm.host.problem("Folders: $path: ${kind.message()}")
+        _ => fail bloovm.host.problem("The scripts in $from can't be read.")
+    }
+    let c = bloovm.host.config(name)?
+    bloovm.identity.write(name, c.identity)?
+    let shares = c.shares.clone()
+    for i in 0..bloovm.model.SLOTS {
+        let path = shares.get(i) ?? ""
+        // The folder can have changed since it was shared.
+        let is_there = !path.is_empty() && refused(path) is .None
+        turn(dir, i, if is_there { real_of(path) } else { "$dir/none" })?
+    }
+    tell(dir, shares)?
+}
+
+/// For the guest, once it answers: takes the scripts and mounts what is not mounted yet.
+pub const UPDATE: str = "modprobe virtiofs; mkdir -p /run/bloovm; mountpoint -q /run/bloovm || mount -t virtiofs -o ro bloovm /run/bloovm && sh /run/bloovm/sbin/bloovm-mounts"
+
+fn turn(dir: str, i: u64, target: str) needs { std.sys.Fs } fails { bloovm.host.Problem } {
+    bloovm.host.delete_file("$dir/slots/$i")
+    std.sys.Fs.symlink(target, "$dir/slots/$i") catch { e => fail bloovm.host.from_io("Folders", e) }
+}
+
+/// The guest reads this list when it starts, before Docker does.
+fn tell(dir: str, shares: Vec<str>) needs { std.sys.Fs } fails { bloovm.host.Problem } {
+    let text = ""
+    for i in 0..shares.len() {
+        if !shares[i].is_empty() {
+            text.push("share$i\t${shares[i]}\n")
+        }
+    }
+    std.sys.Fs.write_atomic("$dir/guest/mounts", text) catch { e => fail bloovm.host.from_io("Folders", e) }
+}
+
+fn save(dir: str, c: bloovm.model.Config) needs { std.sys.Fs } fails { bloovm.host.Problem } {
+    std.sys.Fs.write_atomic("$dir/config.json", std.json.encode(c)) catch { e => fail bloovm.host.from_io("Folders", e) }
+    tell(dir, c.shares)?
+}
+
+/// Has the guest mount place `i`, unless it did.
+fn mount(name: str, i: u64, path: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { bloovm.host.Problem } {
+    let p = bloovm.model.quote(path)
+    let line = "grep -qF \" $$(printf %s $p | sed 's/ /\\\\040/g') virtiofs \" /proc/mounts || { modprobe virtiofs; mkdir -p $p && mount -t virtiofs share$i $p; }"
+    match bloovm.host.exec_text(name, line, 15) {
+        .Some(r) => if r.0 != 0 { fail bloovm.host.problem("$path could not be shared: ${r.1.trim()}") }
+        .None => fail bloovm.host.problem("$path could not be shared: the sandbox does not answer.")
+    }
+}
+
+/// Shares a folder. One inside another that is shared is there already.
+pub fn add(name: str, path: str) needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    let dir = bloovm.host.dir_of(name)
+    let held = bloovm.host.own("$dir/shares.lock") catch { e => fail bloovm.host.from_io("Folders", e) }
+    defer std.sys.Fs.Lock.release(move held)
+    let c = bloovm.host.config(name)?
+    let is_running = bloovm.host.state(name).phase is .Ready
+    if !is_running && bloovm.host.is_supervised(name) {
+        fail bloovm.host.problem("$name is still starting or stopping. Try again in a moment.")
+    }
+    if is_running && !bloovm.host.exists("$dir/slots/0") {
+        fail bloovm.host.problem("$name was started by an older bloovm. Restart it to share folders: bloovm stop $name && bloovm start $name")
+    }
+    for i in 0..c.shares.len() {
+        if !c.shares[i].is_empty() && within(path, c.shares[i]) {
+            if is_running {
+                mount(name, i, c.shares[i])?
+            }
+            return
+        }
+    }
+    if refused(path) is .Some(why) {
+        fail bloovm.host.problem(why)
+    }
+    let at = c.shares.len()
+    for i in 0..c.shares.len() {
+        if c.shares[i].is_empty() {
+            at = i
+            break
+        }
+    }
+    if at >= bloovm.model.SLOTS {
+        fail bloovm.host.problem("$name has ${bloovm.model.SLOTS} folders of the Mac already. Take one away: bloovm unshare $name FOLDER")
+    }
+    if is_running {
+        turn(dir, at, real_of(path))?
+        mount(name, at, path)?
+    }
+    if at == c.shares.len() {
+        c.shares.push(path.clone())
+    } else {
+        c.shares[at] = path.clone()
+    }
+    save(dir, c)?
+}
+
+pub fn remove(name: str, path: str) needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    let dir = bloovm.host.dir_of(name)
+    let held = bloovm.host.own("$dir/shares.lock") catch { e => fail bloovm.host.from_io("Folders", e) }
+    defer std.sys.Fs.Lock.release(move held)
+    let c = bloovm.host.config(name)?
+    for i in 0..c.shares.len() {
+        if c.shares[i] == path {
+            if bloovm.host.state(name).phase is .Ready {
+                let p = bloovm.model.quote(path)
+                if bloovm.host.exec_text(name, "umount $p", 15) is .Some(r) && r.0 != 0 {
+                    fail bloovm.host.problem("$path is in use. Stop the containers and close the terminals that use it. (${r.1.trim()})")
+                }
+                turn(dir, i, "$dir/none")?
+            }
+            c.shares[i] = ""
+            save(dir, c)?
+            return
+        }
+    }
+    fail bloovm.host.problem("$path is not shared with $name. See: bloovm status $name")
+}
+
+/// Shares what a container needs: the folder of its Compose project if that has it, else the folder itself.
+pub fn provide_for(name: str, sources: Vec<str>, project: str) needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    for s in sources {
+        let path = plain(s)
+        if !project.is_empty() && within(path, project) && refused(project) is .None {
+            add(name, project)?
+        } else if is_folder(path) {
+            add(name, path)?
+        } else if bloovm.host.exists(path) {
+            // A single file: it comes with its folder.
+            add(name, bloovm.bundle.parent(path))?
+        } else {
+            // Docker makes a folder that is not there. It has to be the Mac's.
+            let above = bloovm.bundle.parent(path)
+            while !bloovm.host.exists(above) && above.len() > 1 {
+                above = bloovm.bundle.parent(above)
+            }
+            let real = "${real_of(above)}${path[above.len()..]}"
+            if refusal(path, real, real_of(std.sys.Env.var("HOME") ?? "/"), real_of(bloovm.host.home())) is .Some(why) {
+                fail bloovm.host.problem(why)
+            }
+            std.sys.Fs.make_dir_all(path) catch { e => fail bloovm.host.from_io("Folders", e) }
+            add(name, path)?
+        }
+    }
+}

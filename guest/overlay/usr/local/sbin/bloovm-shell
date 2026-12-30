@@ -1,0 +1,8 @@
+#!/bin/sh
+# An interactive shell, over vsock port 1025. The first line has the size of the window and TERM.
+stty -echo; read -r rows cols term; stty sane rows "${rows:-24}" cols "${cols:-80}"
+export TERM="${term:-xterm-256color}" HOME=/root KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /root
+export SHELL=/bin/zsh
+exec zsh -l

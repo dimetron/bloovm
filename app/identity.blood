@@ -1,0 +1,172 @@
+/// The SSH keys and the git settings of the person, for a sandbox that may use them. No private key leaves the
+/// Mac: the sandbox talks to the SSH agent here, through a socket that is a link. Without the link nobody
+/// answers. What it reads lies in `guest/you`, which it can't change.
+namespace bloovm.identity
+
+/// Where the guest sees `guest/you/ssh`.
+const KEYS: str = "/run/bloovm/you/ssh/"
+/// The vsock port that leads from the guest to the agent.
+pub const PORT: u32 = 1026
+
+fn first_word(line: str) -> str {
+    let l = std.text.lower(line.trim()).replace("=", " ").replace("\t", " ")
+    bloovm.share.before(l, " ")
+}
+
+/// The person's SSH settings, for Linux and with the agent of the Mac.
+pub fn ssh_text(config: str, home: str) -> str {
+    let out = "IdentityAgent /run/bloovm-agent.sock\nUserKnownHostsFile ~/.ssh/known_hosts /run/bloovm/you/known_hosts\n"
+    for line in config.split("\n") {
+        let w = first_word(line)
+        // They name programs, sockets and files that only the Mac has.
+        if ["identityagent", "usekeychain", "addkeystoagent", "include", "userknownhostsfile", "controlmaster", "controlpath", "controlpersist"].any(|x| x == w) {
+            continue
+        }
+        let l = line.clone()
+        if w == "identityfile" || w == "certificatefile" {
+            // Only the public halves are there. They tell ssh which key of the agent to use.
+            l = line.replace("~/.ssh/", KEYS).replace("%d/.ssh/", KEYS).replace("$home/.ssh/", KEYS)
+        }
+        out.push("$l\n")
+    }
+    out
+}
+
+/// The agent that ssh of the Mac uses, from the output of `ssh -G`, if its settings name one.
+pub fn agent_of(dump: str, home: str) -> str {
+    for line in dump.split("\n") {
+        if first_word(line) == "identityagent" {
+            let p = line.trim()[13..].trim().replace("\"", "")
+            if p.starts_with("~/") {
+                return "$home/${p[2..]}"
+            }
+            if p.starts_with("/") {
+                return p
+            }
+        }
+    }
+    ""
+}
+
+/// Settings that mean the same on Linux and hold no secret. Others name programs of the Mac, or passwords.
+fn is_kept(key: str, value: str) -> bool {
+    let group = bloovm.share.before(key, ".")
+    if ["user", "alias", "init", "pull", "push", "fetch", "rebase", "branch", "color", "column", "tag", "rerere", "help", "advice"].any(|x| x == group) {
+        return true
+    }
+    if group == "url" {
+        // https://TOKEN@host has a password in it.
+        return !(key.contains("://") && key.contains("@")) && !(value.contains("://") && value.contains("@"))
+    }
+    ["gpg.format", "commit.gpgsign", "commit.verbose", "merge.ff", "merge.conflictstyle", "diff.algorithm", "diff.colormoved", "diff.renames", "diff.mnemonicprefix", "core.autocrlf", "core.quotepath", "core.whitespace", "core.abbrev", "log.date", "status.short", "status.branch"].any(|x| x == key)
+}
+
+/// A git config file, from `git config --list --null`.
+pub fn git_text(list: str, home: str) -> str {
+    // Without the agent there is no signature: the sandbox has no gpg keys.
+    let signs = list.contains("gpg.format\nssh\0")
+    let out = ""
+    for item in list.split("\0") {
+        let i = item.clone()
+        if i.is_empty() {
+            continue
+        }
+        let key = bloovm.share.before(i, "\n")
+        let value = if key.len() < i.len() { i[key.len() + 1..].clone() } else { "true" }
+        if !is_kept(key, value) || !signs && (key == "user.signingkey" || key == "gpg.format" || key.ends_with(".gpgsign")) {
+            continue
+        }
+        if key == "user.signingkey" {
+            value = value.replace("~/.ssh/", KEYS).replace("$home/.ssh/", KEYS)
+        }
+        let group = bloovm.share.before(key, ".")
+        let last: u64 = 0
+        for n in 0..key.len() {
+            if key.byte(n) == '.' {
+                last = n
+            }
+        }
+        if last == 0 {
+            continue
+        }
+        let sub = if last > group.len() { key[group.len() + 1..last].clone() } else { "" }
+        let middle = if sub.is_empty() { "" } else { " \"${quoted(sub)}\"" }
+        let own = key[last + 1..].clone()
+        out.push("[$group$middle]\n\t$own = \"${quoted(value)}\"\n")
+    }
+    out
+}
+
+fn quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") }
+
+fn output(program: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        if o.status is .Code(0) { o.stdout.clone() } else { "" }
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Gives a sandbox what the switch says. Again at each start, as the agent of macOS moves.
+pub fn write(name: str, is_on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloovm.host.Problem } {
+    let dir = bloovm.host.dir_of(name)
+    let you = "$dir/guest/you"
+    let home = std.sys.Env.var("HOME") ?? "/"
+    bloovm.host.delete_file("$dir/agent.sock")
+    try {
+        if bloovm.host.exists(you) {
+            std.sys.Fs.remove_tree(you)?
+        }
+        std.sys.Fs.make_dir_all("$you/ssh")?
+        if !is_on {
+            return
+        }
+        let config = std.sys.Fs.read_text("$home/.ssh/config") ?? ""
+        std.sys.Fs.write_atomic("$you/ssh_config", ssh_text(config, home))?
+        std.sys.Fs.write_atomic("$you/known_hosts", std.sys.Fs.read_text("$home/.ssh/known_hosts") ?? "")?
+        for f in std.sys.Fs.list("$home/.ssh") ?? [] {
+            if f.name.ends_with(".pub") {
+                std.sys.Fs.write_atomic("$you/ssh/${f.name}", std.sys.Fs.read_text("$home/.ssh/${f.name}") ?? "")?
+            }
+        }
+        // Without the tools of Apple, `git` only opens a dialog that offers them.
+        if !output("/usr/bin/xcode-select", ["-p"]).is_empty() {
+            std.sys.Fs.write_atomic("$you/gitconfig", git_text(output("git", ["config", "--global", "--includes", "--list", "--null"]), home))?
+        }
+        let agent = if config.is_empty() { "" } else { agent_of(output("/usr/bin/ssh", ["-F", "$home/.ssh/config", "-G", "bloovm.invalid"]), home) }
+        if agent.is_empty() {
+            agent = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
+        }
+        if !agent.is_empty() {
+            std.sys.Fs.symlink(agent, "$dir/agent.sock")?
+            std.sys.Fs.write_atomic("$you/agent", "")?
+        }
+        // ssh reads settings of root only. libkrun shows the owner that is written here.
+        let _ = output("/usr/bin/xattr", ["-w", "user.containers.override_stat", "0:0:0100644", "$you/ssh_config"])
+    } catch { e => fail bloovm.host.from_io("SSH and git", e) }
+}
+
+/// The switch. Returns what the person should know.
+pub fn set(name: str, is_on: bool) -> str needs { bloovm.host.Mac } fails { bloovm.host.Problem } {
+    let dir = bloovm.host.dir_of(name)
+    let held = bloovm.host.own("$dir/shares.lock") catch { e => fail bloovm.host.from_io("SSH and git", e) }
+    defer std.sys.Fs.Lock.release(move held)
+    let is_old = bloovm.host.is_supervised(name) && !bloovm.host.exists("$dir/guest/you")
+    let c = bloovm.host.config(name)?
+    c.identity = is_on
+    std.sys.Fs.write_atomic("$dir/config.json", std.json.encode(c)) catch { e => fail bloovm.host.from_io("SSH and git", e) }
+    if is_old {
+        fail bloovm.host.problem("$name was started by an older bloovm, so this counts from its next start: bloovm stop $name && bloovm start $name")
+    }
+    write(name, is_on)?
+    if !is_on {
+        return "$name can't use your SSH keys and git settings any more."
+    }
+    if output("/usr/bin/env", ["SSH_AUTH_SOCK=$dir/agent.sock", "/usr/bin/ssh-add", "-l"]).is_empty() {
+        return "$name has your SSH and git settings, but your SSH agent has no key. Add one: ssh-add --apple-use-keychain ~/.ssh/YOUR_KEY"
+    }
+    "$name can use your SSH keys and git settings. The private keys stay on this Mac."
+}

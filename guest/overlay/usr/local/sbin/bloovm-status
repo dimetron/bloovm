@@ -1,0 +1,30 @@
+#!/bin/sh
+# What the window shows, one line for each fact, separated by tabs. Asked every few seconds: keep it cheap.
+awk '/^MemTotal/{t=$2}/^MemAvailable/{a=$2}END{printf "mem\t%d\t%d\n",(t-a)/1024,t/1024}' /proc/meminfo
+awk '{printf "load\t%s\n",$1}' /proc/loadavg
+awk '{printf "uptime\t%d\n",$1}' /proc/uptime
+df -m / | awk 'NR==2{printf "disk\t%d\t%d\n",$3,$2}'
+if [ -S /run/docker.sock ] && docker info >/dev/null 2>&1; then
+    printf 'docker\tready\n'
+    docker ps -a --format 'container	{{.ID}}	{{.Names}}	{{.Image}}	{{.State}}	{{.Status}}'
+elif [ -e /etc/runlevels/default/docker ]; then
+    printf 'docker\tstarting\n'
+else
+    printf 'docker\toff\n'
+fi
+[ -e /etc/runlevels/default/k3s ] || rm -f /run/bloovm-services
+if [ ! -e /etc/runlevels/default/k3s ]; then
+    printf 'k3s\toff\n'
+elif kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready' &&
+     kubectl get serviceaccount default >/dev/null 2>&1; then # without it no pod can be made
+    printf 'k3s\tready\n'
+    kubectl get pods -A --no-headers 2>/dev/null | awk '{printf "pod\t%s\t%s\t%s\t%s\n",$1,$2,$3,$4}'
+    # Namespace, name, type, address, port and its name, for bloovm-ports.
+    kubectl get svc -A -o json 2>/dev/null | jq -r '.items[] | . as $s | select(.spec.clusterIP // "None" | . != "None" and . != "") |
+        .spec.ports[]? | select(.protocol == "TCP") |
+        [$s.metadata.namespace, $s.metadata.name, $s.spec.type, $s.spec.clusterIP, .port, (.name // "-")] | @tsv' >/run/bloovm-services.new &&
+        mv /run/bloovm-services.new /run/bloovm-services
+else
+    printf 'k3s\tstarting\n'
+fi
+bloovm-ports

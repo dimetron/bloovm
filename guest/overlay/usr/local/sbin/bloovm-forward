@@ -1,0 +1,9 @@
+#!/bin/sh
+# bloovm-forward NAMESPACE SERVICE PORT PORT_ON_THE_MAC|off
+wanted=/etc/bloovm/forwards
+mkdir -p /etc/bloovm
+touch $wanted
+awk -F'\t' -v a="$1" -v b="$2" -v c="$3" -v l="$4" '!($1 == a && $2 == b && $3 == c) && $4 != l' $wanted >$wanted.new
+[ "$4" = off ] || printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>$wanted.new
+mv $wanted.new $wanted
+bloovm-ports >/dev/null
